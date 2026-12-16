@@ -68,7 +68,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	}
 	key := k.registryKey()
 	ctx := context.Background()
-	if on, applies, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
+	if on, applies, _, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
 		return on
 	}
 	return registry.fireRule(ctx, key, scope).fired
@@ -119,19 +119,37 @@ func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeVa
 
 // FailWith is Fail with an argument for callbacks configured by CallWith.
 func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) error {
+	_, err := k.CheckWith(ctx, registry, arg, scope...)
+	return err
+}
+
+// Check is Fail that also reports whether a failpoint or rule fired. An injected nil error, which
+// makes the call site skip its own work, and no injection both return a nil error, and only fired
+// tells them apart.
+func (k FaultKey) Check(ctx context.Context, registry *Registry, scope ...ScopeValue) (fired bool, err error) {
+	return k.CheckWith(ctx, registry, nil, scope...)
+}
+
+// CheckWith is Check with an argument for callbacks configured by CallWith.
+func (k FaultKey) CheckWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) (fired bool, err error) {
 	if registry == nil {
-		return nil
+		return false, nil
 	}
-	return k.failWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+	return k.checkWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
 }
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
+	_, err := k.checkWithScope(ctx, registry, arg, scope)
+	return err
+}
+
+func (k FaultKey) checkWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) (bool, error) {
 	key := k.registryKey()
-	if value, applies, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
+	if value, applies, action, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
 		if err != nil {
-			return err
+			return action != ActionNone, err
 		}
-		return value
+		return action != ActionNone, value
 	}
 	result := registry.fireRule(ctx, key, scope)
 	if result.delay > 0 {
@@ -141,23 +159,23 @@ func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any
 			released: result.released,
 		}
 		if released, err := config.holdUntilReleased(ctx); released || err != nil {
-			return err
+			return result.fired, err
 		}
 	}
-	return result.err
+	return result.fired, result.err
 }
 
-func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, error) {
+func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, Action, error) {
 	var skip []entry
 	for {
 		fp, ok := registry.lookup(key, scope, skip).(*Failpoint[T])
 		if !ok {
 			var zero T
-			return zero, false, nil
+			return zero, false, ActionNone, nil
 		}
-		value, applies, err := fp.execute(ctx, &registry.handlers, arg)
+		value, applies, action, err := fp.execute(ctx, &registry.handlers, arg)
 		if applies {
-			return value, true, err
+			return value, true, action, err
 		}
 		// Another execution spent the action after lookup selected it, or a When predicate rejected
 		// this execution: look for a less specific registration.

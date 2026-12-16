@@ -669,6 +669,70 @@ func (s *failpointSuite) TestGateReleaseAllAndCancellation() {
 	})
 }
 
+func (s *failpointSuite) TestCheck() {
+	s.Run("nothing injected", func(s *failpointSuite) {
+		registry, _ := registryWithFailpoint(testFault)
+		fired, err := testFault.Check(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+		fired, err = testFault.Check(s.Context(), nil)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an injected nil error fires", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.Return(nil)
+		fired, err := testFault.Check(s.Context(), registry)
+		s.True(fired)
+		s.NoError(err)
+		s.NoError(testFault.Fail(s.Context(), registry))
+	})
+
+	s.Run("an injected error", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.Return(errBoom, failpoint.Once)
+		fired, err := testFault.Check(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		// The spent failpoint no longer fires.
+		fired, err = testFault.Check(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an argument for the callback", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.CallWith(func(_ context.Context, n int) error {
+			if n == 42 {
+				return errBoom
+			}
+			return nil
+		})
+		fired, err := testFault.CheckWith(s.Context(), registry, 42)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		fired, err = testFault.CheckWith(s.Context(), registry, 1)
+		s.True(fired)
+		s.NoError(err)
+	})
+
+	s.Run("a rule", func(s *failpointSuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testFault.Name()),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Errors: []error{errBoom}}},
+			}},
+		}))
+		fired, err := testFault.Check(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+	})
+}
+
 func (s *failpointSuite) TestGateHeld() {
 	s.Synctest(func(s *failpointSuite) {
 		registry, fp := registryWithFailpoint(testFault)

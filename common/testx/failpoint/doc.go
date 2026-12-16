@@ -81,6 +81,9 @@
 //		return nil
 //	})
 //
+// A call site that skips its own work when a failpoint fires, even with a nil error, asks [FaultKey.Check]
+// whether one fired.
+//
 // # Taking an alternate branch
 //
 // When a test only needs to toggle a branch (such as bypassing a cache), declare a [Switch] instead
