@@ -84,6 +84,22 @@
 // A call site that skips its own work when a failpoint fires, even with a nil error, asks [FaultKey.Check]
 // whether one fired.
 //
+// # Injecting a value
+//
+// When the code under test computes something other than an error, declare a [ValueKey] of its type with
+// [NewValueKey]. The call site uses [ValueKey.Execute], which returns the injected value and whether
+// one was injected, and a test injects it with [Failpoint.Return] or [Failpoint.Call], and holds the
+// execution with any other action:
+//
+//	var OpenFile = failpoint.NewValueKey[OpenResult]("store.open", "The file that Store.Open returns.")
+//
+//	// Production code:
+//	if injected, ok := OpenFile.Execute(ctx, s.failpoints); ok {
+//		return injected.File, injected.Err
+//	}
+//
+// A value key exists in the process only. Remote control and rules cannot name its type.
+//
 // # Taking an alternate branch
 //
 // When a test only needs to toggle a branch (such as bypassing a cache), declare a [Switch] instead
