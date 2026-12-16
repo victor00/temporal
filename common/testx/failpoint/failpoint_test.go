@@ -602,6 +602,140 @@ func (s *failpointSuite) TestPause() {
 	})
 }
 
+func (s *failpointSuite) TestGateReleaseOne() {
+	s.Synctest(func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		gate := fp.Gate()
+		defer fp.Disable()
+		events := make(chan failpoint.Event, 2)
+		defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events <- event })()
+
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- testFault.Fail(s.Context(), registry) }()
+		s.NoError(gate.Wait(s.Context()))
+		go func() { second <- testFault.Fail(s.Context(), registry) }()
+		s.NoError(gate.WaitN(s.Context(), 2))
+		s.Equal(2, gate.Held())
+		s.EqualValues(2, fp.TotalFires())
+		for range 2 {
+			s.Equal(failpoint.Fire{KeyName: testFault.Name(), Action: failpoint.ActionBlock}, s.Rcv(events))
+		}
+		synctest.Wait()
+		s.Empty(first)
+		s.Empty(second)
+
+		gate.ReleaseOne(errBoom)
+		synctest.Wait()
+		s.Len(first, 1)
+		s.ErrorIs(s.Rcv(first), errBoom)
+		s.Empty(second)
+		gate.ReleaseOne(nil)
+		s.NoError(s.Rcv(second))
+	})
+}
+
+func (s *failpointSuite) TestGateReleaseAllAndCancellation() {
+	s.Synctest(func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		gate := fp.Gate()
+		defer fp.Disable()
+
+		canceled, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		first := make(chan error, 1)
+		go func() { first <- testFault.Fail(canceled, registry) }()
+		s.NoError(gate.Wait(s.Context()))
+		cancel()
+		s.ErrorIs(s.Rcv(first), context.Canceled)
+
+		pending := make(chan error, 2)
+		for range 2 {
+			go func() { pending <- testFault.Fail(s.Context(), registry) }()
+		}
+		// The canceled execution left the gate, so two are held.
+		s.NoError(gate.WaitN(s.Context(), 2))
+		s.Equal(2, gate.Held())
+		gate.ReleaseAll(errBang)
+		for range 2 {
+			s.ErrorIs(s.Rcv(pending), errBang)
+		}
+		s.Zero(gate.Held())
+
+		waitCtx, cancelWait := context.WithCancel(s.Context())
+		cancelWait()
+		s.ErrorIs(gate.Wait(waitCtx), context.Canceled)
+		fp.Disable()
+		s.ErrorIs(gate.Wait(s.Context()), failpoint.ErrNotBlocking)
+	})
+}
+
+func (s *failpointSuite) TestGateHeld() {
+	s.Synctest(func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		gate := fp.Gate()
+		defer fp.Disable()
+
+		// HeldCh waits for the next arrival while nothing is held, and is closed at once while something is.
+		s.Zero(gate.Held())
+		next := gate.HeldCh()
+		select {
+		case <-next:
+			s.FailNow("HeldCh was closed with nothing held")
+		default:
+		}
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- testFault.Fail(s.Context(), registry) }()
+		<-next
+		s.Equal(1, gate.Held())
+		<-gate.HeldCh()
+
+		// After a release, the gate holds nothing again until the next arrival, which a count of
+		// arrivals could not tell.
+		gate.ReleaseOne(nil)
+		s.NoError(s.Rcv(first))
+		s.Zero(gate.Held())
+		next = gate.HeldCh()
+		select {
+		case <-next:
+			s.FailNow("HeldCh was closed after the release")
+		default:
+		}
+		go func() { second <- testFault.Fail(s.Context(), registry) }()
+		s.NoError(gate.Wait(s.Context()))
+		<-next
+		fp.Disable()
+		s.NoError(s.Rcv(second))
+
+		// A gate of a disabled failpoint holds nothing for good, so waiting does not block.
+		<-gate.HeldCh()
+		s.ErrorIs(gate.Wait(s.Context()), failpoint.ErrNotBlocking)
+	})
+}
+
+func (s *failpointSuite) TestGateWhenRejectionFallsThrough() {
+	s.Synctest(func(s *failpointSuite) {
+		registry, general := registryWithFailpoint(testFault)
+		general.Return(errBang)
+		scoped := failpoint.New(testFault)
+		registry.Set(scoped, tenant.Matches("acme"))
+		gate := scoped.Gate(failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+		defer scoped.Disable()
+
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
+		s.Zero(gate.Held())
+		s.Zero(scoped.TotalFires())
+
+		done := make(chan error, 1)
+		go func() { done <- testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")) }()
+		s.NoError(gate.Wait(s.Context()))
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")), errBang)
+		gate.ReleaseOne(nil)
+		s.NoError(s.Rcv(done))
+		s.Zero(gate.Held())
+		s.EqualValues(1, scoped.TotalFires())
+	})
+}
+
 func (s *failpointSuite) TestRelease() {
 	for _, tc := range []struct {
 		name    string
@@ -636,12 +770,20 @@ func (s *failpointSuite) TestRelease() {
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
 				},
 				{
+					name:      "gate",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Gate() },
+				},
+				{
 					name:      "pause",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Pause(time.Hour) },
 				},
 				{
 					name:      "block once",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
+				},
+				{
+					name:      "gate once",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Gate(failpoint.Once) },
 				},
 				{
 					name:      "pause once",
@@ -654,7 +796,7 @@ func (s *failpointSuite) TestRelease() {
 						action.configure(fp)
 						defer fp.Disable()
 
-						// An execution is held by the block or pause.
+						// An execution is held by the block, gate, or pause.
 						ctx := s.Context()
 						done := make(chan error, 1)
 						go func() { done <- testFault.Fail(ctx, registry) }()
