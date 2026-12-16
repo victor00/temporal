@@ -74,6 +74,19 @@ type ChasmTask struct {
 	// from the task executable before execution or validation and is not persisted. Surfaced to
 	// CHASM handlers via chasm.TaskAttributes.Attempt.
 	Attempt int
+	// Speculative is set on the task of a side-effect task added by a speculative transition. Such a task
+	// runs from the shard's in-memory queue and is never persisted.
+	Speculative *SpeculativeChasmTask
+}
+
+// SpeculativeChasmTask identifies the cached CHASM tree and the component that a speculative
+// [ChasmTask] belongs to.
+type SpeculativeChasmTask struct {
+	// TreeIncarnation identifies the cached tree that generated the task. A reloaded tree has another.
+	TreeIncarnation uint64
+	// ComponentCreationSeq identifies a component created by a speculative transition. It is zero for a
+	// persisted component.
+	ComponentCreationSeq int64
 }
 
 var _ Task = &ChasmTask{}
