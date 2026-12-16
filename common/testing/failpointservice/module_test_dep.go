@@ -38,6 +38,18 @@ var ProcessModule = fx.Options(
 	}),
 )
 
+// Register serves the remote control of registry on server, for a process without an Fx graph. It
+// returns the function that removes what remote clients installed and releases their holds. It
+// registers nothing without a registry.
+func Register(server grpc.ServiceRegistrar, registry *failpoint.Registry) (closeService func()) {
+	controller := newController(registry, nil)
+	if controller == nil {
+		return func() {}
+	}
+	failpointservice.RegisterFailpointServiceServer(server, controller)
+	return controller.close
+}
+
 type registerParams struct {
 	fx.In
 	Server     *grpc.Server
