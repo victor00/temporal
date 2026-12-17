@@ -327,12 +327,16 @@ func TestScavengerRunsClassicAndFairStores(t *testing.T) {
 }
 
 type recordingExecutor struct {
-	tasks []executor.Task
+	tasks  []executor.Task
+	reject bool
 }
 
 func (e *recordingExecutor) Start() {}
 func (e *recordingExecutor) Stop()  {}
 func (e *recordingExecutor) Submit(task executor.Task) bool {
+	if e.reject {
+		return false
+	}
 	e.tasks = append(e.tasks, task)
 	return true
 }
@@ -442,4 +446,25 @@ func TestFairScavengerSQLIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Tasks, 1)
 	require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
+}
+
+func TestScavengerStopsWhenExecutorRejectsTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	fairMgr := p.NewMockTaskManager(ctrl)
+	var fair p.FairTaskManager = fairMgr
+	scavenger := NewScavenger(nil, fair, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.status.Store(common.DaemonStatusInitialized)
+	scavenger.pollInterval = time.Millisecond
+	recorder := &recordingExecutor{reject: true}
+	scavenger.executor = recorder
+	scavenger.stopWG.Add(1)
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(8, 1)
+	fairMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		&p.ListTaskQueueResponse{Items: []*p.PersistedTaskQueueInfo{info}}, nil,
+	)
+	scavenger.run()
+	require.Empty(t, recorder.tasks)
 }
