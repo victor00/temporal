@@ -8996,3 +8996,267 @@ func (s *matchingEngineSuite) TestSingleSessionWorkflowAdmissionUsesRequestConte
 		})
 	}
 }
+
+func TestStickyFairnessPartitionManager(t *testing.T) {
+	controller := gomock.NewController(t)
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+
+	dcClient := dynamicconfig.NewMemoryClient()
+	dcCollection := dynamicconfig.NewCollection(dcClient, logger)
+	dcCollection.Start()
+	defer dcCollection.Stop()
+
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+	matchingClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+
+	_, registry := createMockNamespaceCache(controller, namespace.Name(namespaceName))
+	config := NewConfig(dcCollection)
+	config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(100 * time.Millisecond)
+	config.MaxTaskDeleteBatchSize = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(1)
+	engine := createTestMatchingEngine(logger, controller, config, matchingClient, registry)
+	engine.Start()
+	defer engine.Stop()
+
+	cleanupFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableFairness, true)
+	defer cleanupFairness()
+	cleanupStickyFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, true)
+	defer cleanupStickyFairness()
+
+	testNamespaceID := uuid.NewString()
+	ns := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: "test-namespace", Id: testNamespaceID},
+		nil,
+		"",
+	)
+	f, err := tqid.NewTaskQueueFamily(testNamespaceID, "test-tq-"+uuid.NewString())
+	require.NoError(t, err)
+	partition := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-queue")
+	tqConfig := newTaskQueueConfig(partition.TaskQueue(), engine.config, ns.Name())
+	userData := &mockUserDataManager{
+		data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {
+						FairnessState: enumsspb.FAIRNESS_STATE_V2,
+					},
+				},
+			},
+		},
+	}
+	pm, err := newTaskQueuePartitionManager(
+		engine, ns, partition, tqConfig, logger, logger, metrics.NoopMetricsHandler, userData,
+	)
+	require.NoError(t, err)
+	engine.partitions[partition.Key()] = pm
+	pm.Start()
+	defer pm.Stop(unloadCauseIdle)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, pm.WaitUntilInitialized(ctx))
+	require.True(t, pm.config.EnableFairness)
+
+	pq := pm.defaultQueue()
+	require.NotNil(t, pq)
+	_, isFair := pq.(*physicalTaskQueueManagerImpl).backlogMgr.(*fairBacklogManagerImpl)
+	require.True(t, isFair)
+
+	_ = dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, false)
+	await.RequireTrue(t, func() bool {
+		return pq.(*physicalTaskQueueManagerImpl).tqCtx.Err() != nil
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond), await.Messagef("physical queue should be stopped when sticky fairness config changes"))
+}
+
+func TestStickyFairnessDisabledUsesPriorityPath(t *testing.T) {
+	controller := gomock.NewController(t)
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+
+	dcClient := dynamicconfig.NewMemoryClient()
+	dcCollection := dynamicconfig.NewCollection(dcClient, logger)
+	dcCollection.Start()
+	defer dcCollection.Stop()
+
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+	matchingClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+
+	_, registry := createMockNamespaceCache(controller, namespace.Name(namespaceName))
+	config := NewConfig(dcCollection)
+	config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(100 * time.Millisecond)
+	config.MaxTaskDeleteBatchSize = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(1)
+	engine := createTestMatchingEngine(logger, controller, config, matchingClient, registry)
+	engine.Start()
+	defer engine.Stop()
+
+	cleanupFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableFairness, true)
+	defer cleanupFairness()
+	cleanupStickyFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, false)
+	defer cleanupStickyFairness()
+
+	testNamespaceID := uuid.NewString()
+	ns := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: "test-namespace", Id: testNamespaceID},
+		nil,
+		"",
+	)
+	userData := &mockUserDataManager{
+		data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {
+						FairnessState: enumsspb.FAIRNESS_STATE_V2,
+					},
+				},
+			},
+		},
+	}
+	startSticky := func(name string) (*taskQueuePartitionManagerImpl, *physicalTaskQueueManagerImpl) {
+		t.Helper()
+		f, err := tqid.NewTaskQueueFamily(testNamespaceID, "test-tq-"+uuid.NewString())
+		require.NoError(t, err)
+		partition := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(name)
+		tqConfig := newTaskQueueConfig(partition.TaskQueue(), engine.config, ns.Name())
+		pm, err := newTaskQueuePartitionManager(
+			engine, ns, partition, tqConfig, logger, logger, metrics.NoopMetricsHandler, userData,
+		)
+		require.NoError(t, err)
+		engine.partitions[partition.Key()] = pm
+		pm.Start()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, pm.WaitUntilInitialized(ctx))
+		pq, ok := pm.defaultQueue().(*physicalTaskQueueManagerImpl)
+		require.True(t, ok)
+		return pm, pq
+	}
+	assertPriorityWithoutDrain := func(pm *taskQueuePartitionManagerImpl, pq *physicalTaskQueueManagerImpl) {
+		t.Helper()
+		require.False(t, pm.config.EnableFairness)
+		require.IsType(t, &priBacklogManagerImpl{}, pq.backlogMgr)
+		db := pq.backlogMgr.getDB()
+		db.Lock()
+		otherHasTasks := db.otherHasTasks
+		db.Unlock()
+		require.False(t, otherHasTasks, "never-fair sticky queue must not start a drain")
+	}
+
+	pm, pq := startSticky("sticky-queue-disabled")
+	assertPriorityWithoutDrain(pm, pq)
+	pm.Stop(unloadCauseIdle)
+
+	_ = dcClient.OverrideSetting(dynamicconfig.MatchingEnableFairness, false)
+	_ = dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, true)
+	pm, pq = startSticky("sticky-queue-missing-base-flag")
+	assertPriorityWithoutDrain(pm, pq)
+	pm.Stop(unloadCauseIdle)
+}
+
+func TestStickyFairnessRollbackStartsDrainWhenFairMetadataExists(t *testing.T) {
+	controller := gomock.NewController(t)
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+
+	dcClient := dynamicconfig.NewMemoryClient()
+	dcCollection := dynamicconfig.NewCollection(dcClient, logger)
+	dcCollection.Start()
+	defer dcCollection.Stop()
+
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+	matchingClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+
+	_, registry := createMockNamespaceCache(controller, namespace.Name(namespaceName))
+	config := NewConfig(dcCollection)
+	config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(100 * time.Millisecond)
+	config.MaxTaskDeleteBatchSize = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(1)
+	engine := createTestMatchingEngine(logger, controller, config, matchingClient, registry)
+	engine.Start()
+	defer engine.Stop()
+
+	cleanupFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableFairness, true)
+	defer cleanupFairness()
+	cleanupStickyFairness := dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, true)
+	defer cleanupStickyFairness()
+
+	testNamespaceID := uuid.NewString()
+	ns := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: "test-namespace", Id: testNamespaceID},
+		nil,
+		"",
+	)
+	f, err := tqid.NewTaskQueueFamily(testNamespaceID, "test-tq-"+uuid.NewString())
+	require.NoError(t, err)
+	partition := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-queue-rollback")
+	userData := &mockUserDataManager{
+		data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {
+						FairnessState: enumsspb.FAIRNESS_STATE_V2,
+					},
+				},
+			},
+		},
+	}
+	startPM := func(tqConfig *taskQueueConfig) (*taskQueuePartitionManagerImpl, *physicalTaskQueueManagerImpl) {
+		t.Helper()
+		pm, err := newTaskQueuePartitionManager(
+			engine, ns, partition, tqConfig, logger, logger, metrics.NoopMetricsHandler, userData,
+		)
+		require.NoError(t, err)
+		engine.partitions[partition.Key()] = pm
+		pm.Start()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, pm.WaitUntilInitialized(ctx))
+		pq, ok := pm.defaultQueue().(*physicalTaskQueueManagerImpl)
+		require.True(t, ok)
+		return pm, pq
+	}
+
+	fairPM, fairPQ := startPM(newTaskQueueConfig(partition.TaskQueue(), engine.config, ns.Name()))
+	require.True(t, fairPM.config.EnableFairness)
+	require.IsType(t, &fairBacklogManagerImpl{}, fairPQ.backlogMgr)
+	fairPM.Stop(unloadCauseIdle)
+
+	_ = dcClient.OverrideSetting(dynamicconfig.MatchingEnableStickyFairness, false)
+	priPM, priPQ := startPM(newTaskQueueConfig(partition.TaskQueue(), engine.config, ns.Name()))
+	defer priPM.Stop(unloadCauseIdle)
+	require.False(t, priPM.config.EnableFairness)
+	require.IsType(t, &priBacklogManagerImpl{}, priPQ.backlogMgr)
+	db := priPQ.backlogMgr.getDB()
+	db.Lock()
+	otherHasTasks := db.otherHasTasks
+	db.Unlock()
+	require.True(t, otherHasTasks, "rollback should drain the existing fair task store")
+}
+
+func TestStickyFairnessProbeErrorResetsRangeID(t *testing.T) {
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+	f, err := tqid.NewTaskQueueFamily("namespace-id", "test-tq")
+	require.NoError(t, err)
+	sticky := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-probe")
+	tqConfig := newTaskQueueConfig(sticky.TaskQueue(), NewConfig(dynamicconfig.NewNoopCollection()), "test-namespace")
+	tqConfig.EnableFairnessConfigured = true
+	probeCalls := 0
+	tqConfig.fairTaskQueueExists = func(context.Context, tqid.Partition) (bool, error) {
+		probeCalls++
+		if probeCalls == 1 {
+			return false, serviceerror.NewUnavailable("transient probe failure")
+		}
+		return false, nil
+	}
+	taskManager := newTestTaskManager(logger)
+	db := newTaskQueueDB(tqConfig, taskManager, UnversionedQueueKey(sticky), logger, metrics.NoopMetricsHandler, false)
+
+	_, err = db.RenewLease(t.Context())
+	require.Error(t, err)
+	db.Lock()
+	require.Zero(t, db.rangeID)
+	require.Nil(t, db.subqueues)
+	db.Unlock()
+
+	_, err = db.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 2, probeCalls)
+}

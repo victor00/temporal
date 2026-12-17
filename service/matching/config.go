@@ -4,8 +4,10 @@
 package matching
 
 import (
+	"context"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
@@ -46,6 +48,8 @@ type (
 
 		RangeSize                                int64
 		EnableFairnessSub                        dynamicconfig.TypedSubscribableWithTaskQueueFilter[dynamicconfig.GradualChange[bool]]
+		EnableStickyFairness                     dynamicconfig.BoolPropertyFnWithTaskQueueFilter
+		EnableStickyFairnessSub                  dynamicconfig.TypedSubscribableWithTaskQueueFilter[bool]
 		GetTasksBatchSize                        dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		GetTasksReloadAt                         dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		UpdateAckInterval                        dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -186,7 +190,11 @@ type (
 		ForwardPollRetryMaxInterval    func() time.Duration
 		RangeSize                      int64
 		EnableFairness                 bool
+		EnableFairnessConfigured       bool
 		EnableFairnessSub              func(func(dynamicconfig.GradualChange[bool])) (dynamicconfig.GradualChange[bool], func())
+		EnableStickyFairness           func() bool
+		EnableStickyFairnessSub        func(func(bool)) (bool, func())
+		fairTaskQueueExists            func(context.Context, tqid.Partition) (bool, error)
 		GetTasksBatchSize              func() int
 		GetTasksReloadAt               func() int
 		UpdateAckInterval              func() time.Duration
@@ -313,6 +321,8 @@ func NewConfig(
 		PollWaitForNamespaceRateLimitToken:       dynamicconfig.PollWaitForNamespaceRateLimitToken.Get(dc),
 		RangeSize:                                100000,
 		EnableFairnessSub:                        dynamicconfig.MatchingEnableFairness.Subscribe(dc),
+		EnableStickyFairness:                     dynamicconfig.MatchingEnableStickyFairness.Get(dc),
+		EnableStickyFairnessSub:                  dynamicconfig.MatchingEnableStickyFairness.Subscribe(dc),
 		GetTasksBatchSize:                        dynamicconfig.MatchingGetTasksBatchSize.Get(dc),
 		GetTasksReloadAt:                         dynamicconfig.MatchingGetTasksReloadAt.Get(dc),
 		UpdateAckInterval:                        dynamicconfig.MatchingUpdateAckInterval.Get(dc),
@@ -424,6 +434,34 @@ func NewConfig(
 	}
 }
 
+func (c *taskQueueConfig) supportsFairness(partition tqid.Partition) bool {
+	if partition.SupportsFairness() {
+		return true
+	}
+	return partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+		c.EnableStickyFairness != nil && c.EnableStickyFairness()
+}
+
+func (c *taskQueueConfig) canMigrateTaskQueue(ctx context.Context, partition tqid.Partition) (bool, error) {
+	if partition.SupportsFairness() {
+		return true, nil
+	}
+	if partition.Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
+		return false, nil
+	}
+	stickyFairnessEnabled := c.EnableStickyFairness != nil && c.EnableStickyFairness()
+	if c.EnableFairnessConfigured && stickyFairnessEnabled {
+		return true, nil
+	}
+	// One of the fairness settings is off. If sticky fairness was enabled earlier,
+	// v2 metadata may still exist after the v1 metadata row was scavenged, so probe
+	// the fair store instead of starting a drain for queues that never used v2.
+	if c.fairTaskQueueExists == nil {
+		return false, nil
+	}
+	return c.fairTaskQueueExists(ctx, partition)
+}
+
 func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *taskQueueConfig {
 	taskQueueName := tq.Name()
 	taskType := tq.TaskType()
@@ -435,6 +473,12 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		RangeSize: config.RangeSize,
 		EnableFairnessSub: func(cb func(dynamicconfig.GradualChange[bool])) (dynamicconfig.GradualChange[bool], func()) {
 			return config.EnableFairnessSub(ns.String(), taskQueueName, taskType, cb)
+		},
+		EnableStickyFairness: func() bool {
+			return config.EnableStickyFairness(ns.String(), taskQueueName, taskType)
+		},
+		EnableStickyFairnessSub: func(cb func(bool)) (bool, func()) {
+			return config.EnableStickyFairnessSub(ns.String(), taskQueueName, taskType, cb)
 		},
 		GetTasksBatchSize: func() int {
 			return config.GetTasksBatchSize(ns.String(), taskQueueName, taskType)

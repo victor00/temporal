@@ -243,9 +243,15 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 		db.subqueues = db.ensureDefaultSubqueuesLocked(nil, 0, 0)
 
 		// If we are the draining one, then assume the other has tasks, so we can migrate
-		// backwards safely. Also assume other has tasks if the config allows for migration
-		// (and the partition supports fairness) since we may have just turned on fairness and need to migrate.
-		canMigrate := db.queue.Partition().SupportsFairness()
+		// backwards safely. Also assume the other table has tasks if this partition can use
+		// fairness (including sticky queues with sticky fairness enabled) since we may have
+		// just turned fairness on or off and need to migrate.
+		canMigrate, err := db.config.canMigrateTaskQueue(ctx, db.queue.Partition())
+		if err != nil {
+			db.rangeID = 0
+			db.subqueues = nil
+			return err
+		}
 		db.otherHasTasks = canMigrate || db.isDraining
 
 		if _, err := db.store.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{

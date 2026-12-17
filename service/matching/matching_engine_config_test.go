@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/tqid"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -113,4 +115,55 @@ func newConcurrencyConfigTestRequest(limit int32) *matchingservice.UpdateTaskQue
 			},
 		},
 	}
+}
+
+func TestStickyFairnessConfig(t *testing.T) {
+	f, err := tqid.NewTaskQueueFamily("namespace-id", "test-task-queue")
+	require.NoError(t, err)
+	sticky := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-1")
+	normal := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).RootPartition()
+
+	disabledCfg := NewConfig(dynamicconfig.NewNoopCollection())
+	disabledTQ := newTaskQueueConfig(sticky.TaskQueue(), disabledCfg, "test-namespace")
+	require.False(t, disabledTQ.supportsFairness(sticky))
+	require.True(t, disabledTQ.supportsFairness(normal))
+
+	canMigrate, err := disabledTQ.canMigrateTaskQueue(t.Context(), normal)
+	require.NoError(t, err)
+	require.True(t, canMigrate)
+	canMigrate, err = disabledTQ.canMigrateTaskQueue(t.Context(), sticky)
+	require.NoError(t, err)
+	require.False(t, canMigrate)
+
+	disabledTQ.EnableFairnessConfigured = true
+	probeCalls := 0
+	disabledTQ.fairTaskQueueExists = func(context.Context, tqid.Partition) (bool, error) {
+		probeCalls++
+		return false, nil
+	}
+	canMigrate, err = disabledTQ.canMigrateTaskQueue(t.Context(), sticky)
+	require.NoError(t, err)
+	require.False(t, canMigrate)
+	require.Equal(t, 1, probeCalls)
+
+	disabledTQ.fairTaskQueueExists = func(context.Context, tqid.Partition) (bool, error) {
+		return true, nil
+	}
+	canMigrate, err = disabledTQ.canMigrateTaskQueue(t.Context(), sticky)
+	require.NoError(t, err)
+	require.True(t, canMigrate)
+
+	enabledCfg := NewConfig(dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+		dynamicconfig.MatchingEnableStickyFairness.Key(): true,
+	}, log.NewNoopLogger()))
+	enabledTQ := newTaskQueueConfig(sticky.TaskQueue(), enabledCfg, "test-namespace")
+	require.True(t, enabledTQ.supportsFairness(sticky))
+	enabledTQ.EnableFairnessConfigured = true
+	enabledTQ.fairTaskQueueExists = func(context.Context, tqid.Partition) (bool, error) {
+		t.Fatal("probe should not run when sticky fairness is enabled")
+		return false, nil
+	}
+	canMigrate, err = enabledTQ.canMigrateTaskQueue(t.Context(), sticky)
+	require.NoError(t, err)
+	require.True(t, canMigrate)
 }

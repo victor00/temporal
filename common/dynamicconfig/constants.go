@@ -1849,6 +1849,11 @@ disabled or scoped by namespace and/or task queue.`,
 		StaticGradualChange(false),
 		`Enable fairness for task dispatching.`,
 	)
+	MatchingEnableStickyFairness = NewTaskQueueBoolSetting(
+		"matching.enableStickyFairness",
+		false,
+		`Enable fairness for sticky task queues. Requires matching.enableFairness to also be enabled.`,
+	)
 	MatchingPriorityLevels = NewTaskQueueIntSetting(
 		"matching.priorityLevels",
 		5,

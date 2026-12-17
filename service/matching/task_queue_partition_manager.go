@@ -37,6 +37,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/number"
+	"go.temporal.io/server/common/persistence"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
@@ -96,6 +97,7 @@ type (
 		initCancel         func()
 
 		cancelFairnessSub          func()
+		cancelStickyFairnessSub    func()
 		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
@@ -246,7 +248,30 @@ func (pm *taskQueuePartitionManagerImpl) initialize() (retErr error) {
 		pm.config.EnableFairnessSub, changeKey, unloadOnConfigChange, pm.engine.timeSource)
 	pm.cancelFairnessSub = cancelFairnessSub
 
-	pm.config.EnableFairness = fairness && pm.partition.SupportsFairness()
+	pm.config.EnableFairnessConfigured = fairness
+	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY && pm.config.EnableStickyFairnessSub != nil {
+		_, pm.cancelStickyFairnessSub = pm.config.EnableStickyFairnessSub(unloadOnConfigChange)
+	}
+
+	pm.config.EnableFairness = fairness && pm.config.supportsFairness(pm.partition)
+	pm.config.fairTaskQueueExists = func(ctx context.Context, partition tqid.Partition) (bool, error) {
+		if pm.engine.fairTaskManager == nil {
+			return false, nil
+		}
+		key := UnversionedQueueKey(partition)
+		_, err := pm.engine.fairTaskManager.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{
+			NamespaceID: key.NamespaceId(),
+			TaskQueue:   key.PersistenceName(),
+			TaskType:    key.TaskType(),
+		})
+		if err == nil {
+			return true, nil
+		}
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return false, nil
+		}
+		return false, err
+	}
 
 	defaultQ, err := newPhysicalTaskQueueManager(pm, UnversionedQueueKey(pm.partition))
 	if err != nil {
@@ -305,6 +330,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelStickyFairnessSub != nil {
+		pm.cancelStickyFairnessSub()
 	}
 	if pm.cancelConcurrencyLimitsSub != nil {
 		pm.cancelConcurrencyLimitsSub()
