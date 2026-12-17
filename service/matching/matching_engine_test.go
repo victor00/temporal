@@ -9375,6 +9375,82 @@ func TestStickyFairnessSubscriptionCanceledOnStop(t *testing.T) {
 	require.True(t, cancelled)
 }
 
+type failingUserDataManager struct {
+	*mockUserDataManager
+	err error
+}
+
+func (m *failingUserDataManager) WaitUntilInitialized(context.Context) error {
+	return m.err
+}
+
+type childNonNormalPartition struct {
+	tqid.Partition
+}
+
+func (childNonNormalPartition) IsChild() bool {
+	return true
+}
+
+func TestPartitionManagerInitializeErrors(t *testing.T) {
+	t.Parallel()
+
+	newTestPM := func(t *testing.T, userData userDataManager, partitionFn func(namespaceID string) tqid.Partition) (*taskQueuePartitionManagerImpl, *namespace.Namespace) {
+		t.Helper()
+		logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+		controller := gomock.NewController(t)
+		matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+		matchingClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+		ns, registry := createMockNamespaceCache(controller, namespace.Name(namespaceName))
+		config := defaultTestConfig()
+		engine := createTestMatchingEngine(logger, controller, config, matchingClient, registry)
+		engine.Start()
+		t.Cleanup(engine.Stop)
+		partition := partitionFn(ns.ID().String())
+		tqConfig := newTaskQueueConfig(partition.TaskQueue(), engine.config, ns.Name())
+		pm, err := newTaskQueuePartitionManager(
+			engine, ns, partition, tqConfig, logger, logger, metrics.NoopMetricsHandler, userData,
+		)
+		require.NoError(t, err)
+		return pm, ns
+	}
+
+	t.Run("user data manager failure", func(t *testing.T) {
+		t.Parallel()
+		initErr := serviceerror.NewUnavailable("user data initialization failed")
+		pm, _ := newTestPM(t, &failingUserDataManager{
+			mockUserDataManager: &mockUserDataManager{},
+			err:                 initErr,
+		}, func(namespaceID string) tqid.Partition {
+			f, err := tqid.NewTaskQueueFamily(namespaceID, "init-user-data-error-"+uuid.NewString())
+			require.NoError(t, err)
+			return f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).RootPartition()
+		})
+		defer pm.Stop(unloadCauseIdle)
+
+		err := pm.initialize()
+		require.ErrorIs(t, err, initErr)
+	})
+
+	t.Run("physical queue manager failure", func(t *testing.T) {
+		t.Parallel()
+		pm, _ := newTestPM(t, &mockUserDataManager{}, func(namespaceID string) tqid.Partition {
+			f, err := tqid.NewTaskQueueFamily(namespaceID, "init-physical-queue-error-"+uuid.NewString())
+			require.NoError(t, err)
+			return childNonNormalPartition{
+				Partition: f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).RootPartition(),
+			}
+		})
+		defer pm.Stop(unloadCauseIdle)
+
+		err := pm.initialize()
+		require.ErrorContains(t, err, "physical queue of normal partition expected")
+		_, waitErr := pm.defaultQueueFuture.Get(t.Context())
+		require.ErrorContains(t, waitErr, "physical queue of normal partition expected")
+	})
+}
+
 func TestStickyFairnessProbeErrorResetsRangeID(t *testing.T) {
 	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
 	f, err := tqid.NewTaskQueueFamily("namespace-id", "test-tq")
