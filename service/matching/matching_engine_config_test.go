@@ -122,16 +122,21 @@ func TestStickyFairnessConfig(t *testing.T) {
 	require.NoError(t, err)
 	sticky := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-1")
 	normal := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).RootPartition()
+	workerCommands := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).WorkerCommandsPartition()
 
 	disabledCfg := NewConfig(dynamicconfig.NewNoopCollection())
 	disabledTQ := newTaskQueueConfig(sticky.TaskQueue(), disabledCfg, "test-namespace")
 	require.False(t, disabledTQ.supportsFairness(sticky))
 	require.True(t, disabledTQ.supportsFairness(normal))
+	require.False(t, disabledTQ.supportsFairness(workerCommands))
 
 	canMigrate, err := disabledTQ.canMigrateTaskQueue(t.Context(), normal)
 	require.NoError(t, err)
 	require.True(t, canMigrate)
 	canMigrate, err = disabledTQ.canMigrateTaskQueue(t.Context(), sticky)
+	require.NoError(t, err)
+	require.False(t, canMigrate)
+	canMigrate, err = disabledTQ.canMigrateTaskQueue(t.Context(), workerCommands)
 	require.NoError(t, err)
 	require.False(t, canMigrate)
 

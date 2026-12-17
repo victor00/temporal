@@ -249,7 +249,8 @@ func (pm *taskQueuePartitionManagerImpl) initialize() (retErr error) {
 	pm.cancelFairnessSub = cancelFairnessSub
 
 	pm.config.EnableFairnessConfigured = fairness
-	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY && pm.config.EnableStickyFairnessSub != nil {
+	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+		fairness && pm.config.EnableStickyFairnessSub != nil {
 		_, pm.cancelStickyFairnessSub = pm.config.EnableStickyFairnessSub(unloadOnConfigChange)
 	}
 
