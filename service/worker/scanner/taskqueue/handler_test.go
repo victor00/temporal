@@ -29,7 +29,7 @@ func newSubqueueTaskQueueInfo(rangeID int64, subqueues int) *p.PersistedTaskQueu
 			NamespaceId:    "namespace-id",
 			Name:           "test-task-queue",
 			TaskType:       enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-			Kind:           enumspb.TASK_QUEUE_KIND_STICKY,
+			Kind:           enumspb.TASK_QUEUE_KIND_NORMAL,
 			LastUpdateTime: timestamppb.New(time.Now().Add(-72 * time.Hour)),
 			Subqueues:      subqueueInfos,
 		},
