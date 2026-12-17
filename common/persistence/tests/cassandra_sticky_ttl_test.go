@@ -79,7 +79,7 @@ func TestCassandraStickyTaskQueueTTL(t *testing.T) {
 			if tc.fair {
 				taskPass = 1
 			}
-			task := func(id int64) *persistencespb.AllocatedTaskInfo {
+			task := func(id int64, expiry *timestamppb.Timestamp) *persistencespb.AllocatedTaskInfo {
 				return &persistencespb.AllocatedTaskInfo{
 					TaskId:   id,
 					TaskPass: taskPass,
@@ -87,7 +87,7 @@ func TestCassandraStickyTaskQueueTTL(t *testing.T) {
 						NamespaceId: namespaceID,
 						WorkflowId:  "wf",
 						RunId:       uuid.NewString(),
-						ExpiryTime:  timestamppb.New(now.Add(time.Hour)),
+						ExpiryTime:  expiry,
 						CreateTime:  timestamppb.New(now),
 						Clock:       &clockspb.VectorClock{},
 					},
@@ -95,9 +95,12 @@ func TestCassandraStickyTaskQueueTTL(t *testing.T) {
 			}
 			for i, updateMetadata := range []bool{true, false} {
 				_, err = taskManager.CreateTasks(ctx, &p.CreateTasksRequest{
-					TaskQueueInfo:  &p.PersistedTaskQueueInfo{RangeID: 2, Data: info},
-					Tasks:          []*persistencespb.AllocatedTaskInfo{task(int64(i + 1))},
-					Subqueues:      []int{0},
+					TaskQueueInfo: &p.PersistedTaskQueueInfo{RangeID: 2, Data: info},
+					Tasks: []*persistencespb.AllocatedTaskInfo{
+						task(int64(i+1), timestamppb.New(now.Add(time.Hour))),
+						task(int64(i+100), nil),
+					},
+					Subqueues:      []int{0, 0},
 					UpdateMetadata: updateMetadata,
 				})
 				require.NoError(t, err)

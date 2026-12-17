@@ -118,3 +118,62 @@ func TestTaskManagerSingleSessionMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskManagerCreateTasksMetadataExpiry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		assigned bool
+	}{
+		{name: "ordinary sticky keeps expiry"},
+		{name: "assigned sticky clears expiry", assigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tv := testvars.New(t)
+			store := mock.NewMockTaskStore(gomock.NewController(t))
+			serializer := serialization.NewSerializer()
+			manager := persistence.NewTaskManager(store, serializer)
+			now := time.Unix(42, 0)
+			info := &persistencespb.TaskQueueInfo{
+				NamespaceId:    tv.NamespaceID().String(),
+				Name:           tv.StickyTaskQueue().GetName(),
+				TaskType:       enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				Kind:           enumspb.TASK_QUEUE_KIND_STICKY,
+				ExpiryTime:     timestamppb.New(now.Add(time.Hour)),
+				LastUpdateTime: timestamppb.New(now),
+			}
+			if tc.assigned {
+				info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+			}
+			task := &persistencespb.AllocatedTaskInfo{
+				TaskId: 1,
+				Data: &persistencespb.TaskInfo{
+					NamespaceId:      tv.NamespaceID().String(),
+					WorkflowId:       tv.WorkflowID(),
+					RunId:            tv.RunID(),
+					ScheduledEventId: 1,
+					CreateTime:       timestamppb.New(now),
+					ExpiryTime:       timestamppb.New(now.Add(time.Hour)),
+				},
+			}
+			store.EXPECT().CreateTasks(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *persistence.InternalCreateTasksRequest) (*persistence.CreateTasksResponse, error) {
+					require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, req.TaskQueueKind)
+					if tc.assigned {
+						require.Nil(t, req.ExpiryTime)
+					} else {
+						protorequire.ProtoEqual(t, info.ExpiryTime, req.ExpiryTime)
+					}
+					return &persistence.CreateTasksResponse{UpdatedMetadata: true}, nil
+				},
+			)
+			_, err := manager.CreateTasks(t.Context(), &persistence.CreateTasksRequest{
+				TaskQueueInfo:  &persistence.PersistedTaskQueueInfo{Data: info, RangeID: 1},
+				Tasks:          []*persistencespb.AllocatedTaskInfo{task},
+				UpdateMetadata: true,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
