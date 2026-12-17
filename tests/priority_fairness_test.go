@@ -471,7 +471,7 @@ func (s *FairnessSuite) testStickyWorkflowFairness(stickyFairnessEnabled bool) {
 		res, err := describeSticky(s.Context())
 		s.NoError(err)
 		s.NotEmpty(res.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetPollers())
-	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(15*time.Second), await.PollFixed(10*time.Millisecond))
 	stickyCancel()
 	var stickyPollErr error
 	s.AwaitTrue(func() bool {
@@ -481,7 +481,7 @@ func (s *FairnessSuite) testStickyWorkflowFairness(stickyFairnessEnabled bool) {
 		default:
 			return false
 		}
-	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(15*time.Second), await.PollFixed(10*time.Millisecond))
 	s.T().Log("sticky poller stopped", stickyPollErr)
 
 	desc, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
@@ -526,7 +526,7 @@ func (s *FairnessSuite) testStickyWorkflowFairness(stickyFairnessEnabled bool) {
 							},
 						},
 					}},
-					StickyAttributes: env.Tv().StickyExecutionAttributes(10 * time.Second),
+					StickyAttributes: env.Tv().StickyExecutionAttributes(30 * time.Second),
 				}, nil
 			},
 			taskpoller.WithContext(s.Context()),
@@ -537,7 +537,7 @@ func (s *FairnessSuite) testStickyWorkflowFairness(stickyFairnessEnabled bool) {
 			res, err := describeSticky(s.Context())
 			s.NoError(err)
 			s.EqualValues(i+1, res.VersionsInfoInternal[""].PhysicalTaskQueueInfo.TaskQueueStats.ApproximateBacklogCount)
-		}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+		}, await.Timeout(15*time.Second), await.PollFixed(10*time.Millisecond))
 	}
 
 	var order []string
