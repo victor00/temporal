@@ -170,29 +170,35 @@ func (s *Scavenger) run() {
 	}()
 
 	for _, store := range s.stores {
-		var pageToken []byte
-		for {
-			resp, err := s.listTaskQueue(s.lifecycleCtx, store, taskQueueBatchSize, pageToken)
-			if err != nil {
-				s.logger.Error("listTaskQueue error", tag.Error(err))
-				return
-			}
-
-			for _, item := range resp.Items {
-				atomic.AddInt64(&s.stats.taskqueue.nProcessed, 1)
-				if !s.executor.Submit(s.newTaskForStore(store, item)) {
-					return
-				}
-			}
-
-			pageToken = resp.NextPageToken
-			if pageToken == nil {
-				break
-			}
+		if !s.submitStoreTasks(store) {
+			return
 		}
 	}
 
 	s.awaitExecutor()
+}
+
+func (s *Scavenger) submitStoreTasks(store scavengerStore) bool {
+	var pageToken []byte
+	for {
+		resp, err := s.listTaskQueue(s.lifecycleCtx, store, taskQueueBatchSize, pageToken)
+		if err != nil {
+			s.logger.Error("listTaskQueue error", tag.Error(err))
+			return true
+		}
+
+		for _, item := range resp.Items {
+			atomic.AddInt64(&s.stats.taskqueue.nProcessed, 1)
+			if !s.executor.Submit(s.newTaskForStore(store, item)) {
+				return false
+			}
+		}
+
+		pageToken = resp.NextPageToken
+		if pageToken == nil {
+			return true
+		}
+	}
 }
 
 // process is a callback function that gets invoked from within the executor.Run() method
@@ -216,10 +222,10 @@ func (s *Scavenger) awaitExecutor() {
 }
 
 func (s *Scavenger) emitStats() {
-	metrics.TaskProcessedCount.With(s.metricsHandler).Record(float64(s.stats.task.nProcessed))
-	metrics.TaskDeletedCount.With(s.metricsHandler).Record(float64(s.stats.task.nDeleted))
-	metrics.TaskQueueProcessedCount.With(s.metricsHandler).Record(float64(s.stats.taskqueue.nProcessed))
-	metrics.TaskQueueDeletedCount.With(s.metricsHandler).Record(float64(s.stats.taskqueue.nDeleted))
+	metrics.TaskProcessedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.task.nProcessed)))
+	metrics.TaskDeletedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.task.nDeleted)))
+	metrics.TaskQueueProcessedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.taskqueue.nProcessed)))
+	metrics.TaskQueueDeletedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.taskqueue.nDeleted)))
 }
 
 // newTask returns an executable task for the first configured store.

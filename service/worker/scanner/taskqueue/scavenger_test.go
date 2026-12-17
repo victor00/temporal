@@ -4,17 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	persistencesql "go.temporal.io/server/common/persistence/sql"
+	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite"
+	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/worker/scanner/executor"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -45,8 +54,8 @@ func (s *ScavengerTestSuite) SetupTest() {
 	s.taskTables = make(map[string]*mockTaskTable)
 	logger := log.NewTestLogger()
 	s.scvgr = NewScavenger(s.taskMgr, nil, metrics.NoopMetricsHandler, logger)
-	maxTasksPerJob = 4
-	executorPollInterval = time.Millisecond * 50
+	s.scvgr.maxTasksPerJob = 4
+	s.scvgr.pollInterval = time.Millisecond * 50
 }
 
 func (s *ScavengerTestSuite) TearDownTest() {
@@ -269,6 +278,7 @@ func TestSingleSessionMetadataCleanup(t *testing.T) {
 }
 
 func TestScavengerRunsClassicAndFairStores(t *testing.T) {
+	t.Parallel()
 	ctrl := gomock.NewController(t)
 	classicMgr := p.NewMockTaskManager(ctrl)
 	fairMgr := p.NewMockTaskManager(ctrl)
@@ -314,4 +324,122 @@ func TestScavengerRunsClassicAndFairStores(t *testing.T) {
 		t.Fatal("timed out waiting for scavenger to finish")
 	}
 	require.Equal(t, int64(2), scavenger.stats.taskqueue.nDeleted)
+}
+
+type recordingExecutor struct {
+	tasks []executor.Task
+}
+
+func (e *recordingExecutor) Start() {}
+func (e *recordingExecutor) Stop()  {}
+func (e *recordingExecutor) Submit(task executor.Task) bool {
+	e.tasks = append(e.tasks, task)
+	return true
+}
+func (e *recordingExecutor) TaskCount() int64 { return 0 }
+
+func TestScavengerContinuesToNextStoreAfterListError(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	classicMgr := p.NewMockTaskManager(ctrl)
+	fairMgr := p.NewMockTaskManager(ctrl)
+	var fair p.FairTaskManager = fairMgr
+	scavenger := NewScavenger(classicMgr, fair, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.status.Store(common.DaemonStatusInitialized)
+	scavenger.pollInterval = time.Millisecond
+	recorder := &recordingExecutor{}
+	scavenger.executor = recorder
+	scavenger.stopWG.Add(1)
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	fairInfo := newSubqueueTaskQueueInfo(8, 1)
+	fairInfo.Data.Name = "fair-test-task-queue"
+	classicMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(nil, errTest)
+	fairMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		&p.ListTaskQueueResponse{Items: []*p.PersistedTaskQueueInfo{fairInfo}}, nil,
+	)
+
+	scavenger.run()
+	require.Len(t, recorder.tasks, 1)
+}
+
+func newSQLiteTaskManagers(t *testing.T) (p.TaskManager, p.FairTaskManager) {
+	t.Helper()
+	cfg := &config.SQL{
+		PluginName:         "sqlite",
+		DatabaseName:       uuid.NewString(),
+		ConnectProtocol:    "tcp",
+		TaskScanPartitions: 1,
+		ConnectAttributes:  map[string]string{"mode": "memory", "cache": "private"},
+	}
+	logger := log.NewTestLogger()
+	serializer := serialization.NewSerializer()
+	factory := persistencesql.NewFactory(
+		*cfg, resolver.NewNoopResolver(), "test", logger, metrics.NoopMetricsHandler, serializer,
+	)
+	t.Cleanup(factory.Close)
+	classicStore, err := factory.NewTaskStore()
+	require.NoError(t, err)
+	fairStore, err := factory.NewFairTaskStore()
+	require.NoError(t, err)
+	return p.NewTaskManager(classicStore, serializer), p.NewTaskManager(fairStore, serializer)
+}
+
+func TestFairScavengerSQLIntegration(t *testing.T) {
+	t.Parallel()
+	_, fairMgr := newSQLiteTaskManagers(t)
+	ctx := t.Context()
+	namespaceID := uuid.NewString()
+	taskQueueName := "fair-sql-scavenger"
+	taskQueueInfo := &persistencespb.TaskQueueInfo{
+		NamespaceId:    namespaceID,
+		Name:           taskQueueName,
+		TaskType:       enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		Kind:           enumspb.TASK_QUEUE_KIND_NORMAL,
+		LastUpdateTime: timestamppb.New(time.Now().Add(-72 * time.Hour)),
+		Subqueues: []*persistencespb.SubqueueInfo{
+			{Key: &persistencespb.SubqueueKey{Priority: 2}},
+			{Key: &persistencespb.SubqueueKey{Priority: 3}},
+		},
+	}
+	_, err := fairMgr.CreateTaskQueue(ctx, &p.CreateTaskQueueRequest{
+		RangeID:       7,
+		TaskQueueInfo: taskQueueInfo,
+	})
+	require.NoError(t, err)
+
+	expired := func(id, pass int64) *persistencespb.AllocatedTaskInfo {
+		return testTask(id, pass, true)
+	}
+	live := testTask(20, 2000, false)
+	_, err = fairMgr.CreateTasks(ctx, &p.CreateTasksRequest{
+		TaskQueueInfo: &p.PersistedTaskQueueInfo{RangeID: 7, Data: taskQueueInfo},
+		Tasks:         []*persistencespb.AllocatedTaskInfo{expired(1, 1000), expired(2, 1000), live},
+		Subqueues:     []int{0, 0, 1},
+	})
+	require.NoError(t, err)
+
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.pollInterval = time.Millisecond
+	scavenger.Start()
+	select {
+	case <-scavenger.stopC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scavenger to finish")
+	}
+
+	resp, err := fairMgr.GetTasks(ctx, &p.GetTasksRequest{
+		NamespaceID:        namespaceID,
+		TaskQueue:          taskQueueName,
+		TaskType:           enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		InclusiveMinPass:   1,
+		InclusiveMinTaskID: 0,
+		ExclusiveMaxTaskID: math.MaxInt64,
+		Subqueue:           1,
+		PageSize:           taskBatchSize,
+		UseLimit:           true,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Tasks, 1)
+	require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
 }
