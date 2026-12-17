@@ -79,6 +79,7 @@ func (s *Scavenger) getTasks(
 	store scavengerStore,
 	key *p.TaskQueueKey,
 	subqueue int,
+	minTaskID int64,
 	batchSize int,
 ) (*p.GetTasksResponse, error) {
 	var err error
@@ -88,7 +89,7 @@ func (s *Scavenger) getTasks(
 			NamespaceID:        key.NamespaceID,
 			TaskQueue:          key.TaskQueueName,
 			TaskType:           key.TaskQueueType,
-			InclusiveMinTaskID: 0, // get the first N tasks sorted by taskID
+			InclusiveMinTaskID: minTaskID,
 			ExclusiveMaxTaskID: math.MaxInt64,
 			Subqueue:           subqueue,
 			PageSize:           batchSize,

@@ -28,15 +28,18 @@ const scannerTaskQueuePrefix = "temporal-sys-tl-scanner"
 // is more work to do subsequently, this handler will return StatusDefer
 // with the assumption that the executor will schedule this task later
 //
-// Each loop of the handler proceeds as follows
-//   - Retrieve the next batch of tasks sorted by task_id for this task queue from persistence
-//   - If there are 0 tasks for this task queue, try deleting the task queue if its idle
-//   - If any of the tasks in the batch isn't expired, we are done. Since tasks are retrieved
-//     in sorted order, if one of the tasks isn't expired, chances are, none of the tasks above
-//     it are expired as well - so, we give up and wait for the next run
-//   - Delete the entire batch of tasks
-//   - If the number of tasks retrieved is less than batchSize, there are no more tasks in the task queue
-//     Try deleting the task queue if its idle
+// Each loop of the handler proceeds as follows, for every subqueue of the
+// task queue (tasks are partitioned into subqueues to implement priority and
+// fairness, so expired tasks must be scavenged from all of them and the queue
+// itself may only be deleted once all of its subqueues are empty)
+//   - Retrieve the next batch of tasks sorted by task_id for this subqueue
+//   - If there are 0 tasks for this subqueue, move on to the next subqueue
+//   - If the batch contains a live task, delete any expired prefix before it,
+//     keep the queue metadata alive, and stop scanning this subqueue
+//   - Delete the entire expired batch
+//   - If the number of tasks retrieved is less than batchSize, there are no more tasks
+//     in the subqueue; move to the next subqueue and delete idle metadata only when every
+//     subqueue has been drained
 func (s *Scavenger) deleteHandler(store scavengerStore, key *p.TaskQueueKey, state *taskQueueState) handlerStatus {
 	var err error
 	var nProcessed, nDeleted int
@@ -46,41 +49,128 @@ func (s *Scavenger) deleteHandler(store scavengerStore, key *p.TaskQueueKey, sta
 	if store.fair {
 		return s.deleteFairHandler(store, key, state, &nProcessed, &nDeleted, &err)
 	}
+	return s.deleteClassicHandler(store, key, state, &nProcessed, &nDeleted, &err)
+}
 
+func (s *Scavenger) deleteClassicHandler(
+	store scavengerStore,
+	key *p.TaskQueueKey,
+	state *taskQueueState,
+	nProcessed *int,
+	nDeleted *int,
+	err *error,
+) handlerStatus {
+	hasRemainingTasks := false
 	limit := s.jobLimit()
-	for nProcessed < limit {
-		resp, err1 := s.getTasks(s.lifecycleCtx, store, key, 0, taskBatchSize)
-		if err1 != nil {
-			err = err1
-			return handlerStatusErr
-		}
-
-		nTasks := len(resp.Tasks)
-		if nTasks == 0 {
-			s.tryDeleteTaskQueue(store, key, state)
-			return handlerStatusDone
-		}
-
-		for _, task := range resp.Tasks {
-			nProcessed++
-			if !matching.IsTaskExpired(task) {
-				return handlerStatusDone
+	for subqueue := 0; subqueue < state.subqueueCount && *nDeleted < limit; subqueue++ {
+		minTaskID := int64(0)
+		for *nDeleted < limit {
+			resp, err1 := s.getTasks(s.lifecycleCtx, store, key, subqueue, minTaskID, taskBatchSize)
+			if err1 != nil {
+				*err = err1
+				return handlerStatusErr
 			}
-		}
 
-		lastTaskID := resp.Tasks[nTasks-1].GetTaskId()
-		if _, err = s.completeTasks(s.lifecycleCtx, store, key, 0, lastTaskID+1, nTasks); err != nil {
-			return handlerStatusErr
-		}
+			nTasks := len(resp.Tasks)
+			if nTasks == 0 {
+				break
+			}
 
-		nDeleted += nTasks
-		if nTasks < taskBatchSize {
-			s.tryDeleteTaskQueue(store, key, state)
-			return handlerStatusDone
+			expiredCount := 0
+			liveIndex := -1
+			for i, task := range resp.Tasks {
+				if !matching.IsTaskExpired(task) {
+					liveIndex = i
+					break
+				}
+				expiredCount++
+			}
+
+			if liveIndex >= 0 {
+				hasRemainingTasks = true
+				if expiredCount > 0 {
+					live := resp.Tasks[liveIndex]
+					n, err1 := s.completeTasks(
+						s.lifecycleCtx,
+						store,
+						key,
+						subqueue,
+						live.GetTaskId(),
+						expiredCount,
+					)
+					if err1 != nil {
+						*err = err1
+						return handlerStatusErr
+					}
+
+					deleted := n
+					if deleted == p.UnknownNumRowsAffected {
+						deleted = expiredCount
+					}
+					*nDeleted += deleted
+					*nProcessed += deleted
+					if deleted > 0 && deleted < expiredCount {
+						lastDeleted := resp.Tasks[deleted-1]
+						minTaskID = lastDeleted.GetTaskId() + 1
+						continue
+					}
+					if deleted < expiredCount {
+						// No progress was made on the expired prefix; leave it for a later run.
+						*nProcessed++
+						break
+					}
+				}
+				*nProcessed++ // count the live task that stops this subqueue scan
+				break
+			}
+
+			lastTask := resp.Tasks[nTasks-1]
+			n, err1 := s.completeTasks(
+				s.lifecycleCtx,
+				store,
+				key,
+				subqueue,
+				lastTask.GetTaskId()+1,
+				nTasks,
+			)
+			if err1 != nil {
+				*err = err1
+				return handlerStatusErr
+			}
+
+			deleted := n
+			if deleted == p.UnknownNumRowsAffected {
+				// Cassandra cannot report row counts; all rows below the watermark were deleted.
+				deleted = nTasks
+			}
+			*nDeleted += deleted
+			if deleted < nTasks {
+				*nProcessed += deleted
+				if deleted == 0 {
+					hasRemainingTasks = true
+					break
+				}
+				lastDeleted := resp.Tasks[deleted-1]
+				minTaskID = lastDeleted.GetTaskId() + 1
+				continue
+			}
+
+			*nProcessed += nTasks
+			minTaskID = lastTask.GetTaskId() + 1
+			if nTasks < taskBatchSize {
+				break
+			}
 		}
 	}
 
-	return handlerStatusDefer
+	if *nDeleted >= limit {
+		return handlerStatusDefer
+	}
+	if hasRemainingTasks {
+		return handlerStatusDone
+	}
+	s.tryDeleteTaskQueue(store, key, state)
+	return handlerStatusDone
 }
 
 func (s *Scavenger) deleteFairHandler(
@@ -106,9 +196,9 @@ func (s *Scavenger) deleteFairHandler(
 
 	hasRemainingTasks := false
 	limit := s.jobLimit()
-	for subqueue := 0; subqueue < state.subqueueCount && *nProcessed < limit; subqueue++ {
+	for subqueue := 0; subqueue < state.subqueueCount && *nDeleted < limit; subqueue++ {
 		minPass, minTaskID := int64(1), int64(0)
-		for *nProcessed < limit {
+		for *nDeleted < limit {
 			resp, err1 := s.getFairTasks(s.lifecycleCtx, store, key, subqueue, minPass, minTaskID, taskBatchSize)
 			if err1 != nil {
 				*err = err1
@@ -217,7 +307,7 @@ func (s *Scavenger) deleteFairHandler(
 		}
 	}
 
-	if *nProcessed >= limit {
+	if *nDeleted >= limit {
 		return handlerStatusDefer
 	}
 	if hasRemainingTasks {

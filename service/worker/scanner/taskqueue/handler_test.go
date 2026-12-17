@@ -1018,3 +1018,354 @@ func TestScavengerClassicKeepsQueueWithinGracePeriod(t *testing.T) {
 	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
 	require.Zero(t, scavenger.stats.taskqueue.nDeleted)
 }
+
+func classicGetRequest(key p.TaskQueueKey, subqueue int, minTaskID int64) *p.GetTasksRequest {
+	return &p.GetTasksRequest{
+		NamespaceID:        key.NamespaceID,
+		TaskQueue:          key.TaskQueueName,
+		TaskType:           key.TaskQueueType,
+		InclusiveMinTaskID: minTaskID,
+		ExclusiveMaxTaskID: math.MaxInt64,
+		Subqueue:           subqueue,
+		PageSize:           taskBatchSize,
+	}
+}
+
+func classicKey(info *p.PersistedTaskQueueInfo) p.TaskQueueKey {
+	return p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+}
+
+func TestScavengerClassicScansAllSubqueuesAndDeletesIdleQueue(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 2)
+	key := classicKey(info)
+	expired := testTask(20, 0, true)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(&p.GetTasksResponse{}, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 1, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxTaskID: 21,
+			Subqueue:           1,
+			Limit:              1,
+		}).Return(1, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicKeepsQueueWithLiveTaskInLaterSubqueue(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 2)
+	key := classicKey(info)
+	expired := testTask(10, 0, true)
+	live := testTask(20, 0, false)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxTaskID: 11,
+			Subqueue:           0,
+			Limit:              1,
+		}).Return(1, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 1, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{live}}, nil,
+		),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicDeletesExpiredPrefixBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := classicKey(info)
+	expired := testTask(9, 0, true)
+	live := testTask(10, 0, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+		NamespaceID:        key.NamespaceID,
+		TaskQueueName:      key.TaskQueueName,
+		TaskType:           key.TaskQueueType,
+		ExclusiveMaxTaskID: live.GetTaskId(),
+		Subqueue:           0,
+		Limit:              1,
+	}).Return(1, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicResumesPartialPrefixBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := classicKey(info)
+	first := testTask(9, 0, true)
+	second := testTask(10, 0, true)
+	live := testTask(11, 0, false)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{first, second, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              2,
+		}).Return(1, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, first.GetTaskId()+1)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{second, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              1,
+		}).Return(1, nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(2), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicKeepsQueueWhenPrefixDeleteMakesNoProgress(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 0, true)
+	live := testTask(10, 0, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicCountsUnknownRowsBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 0, true)
+	live := testTask(10, 0, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(p.UnknownNumRowsAffected, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicReturnsErrWhenPrefixDeleteFails(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 0, true)
+	live := testTask(10, 0, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, errTest)
+
+	require.Equal(t, handlerStatusErr, scavenger.newTask(info).Run())
+}
+
+func TestScavengerClassicContinuesAfterPartialDelete(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := classicKey(info)
+	first := testTask(9, 0, true)
+	second := testTask(10, 0, true)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{first, second}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(1, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, first.GetTaskId()+1)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{second}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(1, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(2), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicKeepsQueueWhenExpiredDeleteMakesNoProgress(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 0, true)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicCountsUnknownRowsAsDeleted(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := classicKey(info)
+	expired := testTask(9, 0, true)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(p.UnknownNumRowsAffected, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicScansNextBatchAfterFullDelete(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := classicKey(info)
+	batch := make([]*persistencespb.AllocatedTaskInfo, 0, taskBatchSize)
+	for i := range taskBatchSize {
+		batch = append(batch, testTask(int64(i+1), 0, true))
+	}
+	last := testTask(int64(taskBatchSize+1), 0, true)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(
+			&p.GetTasksResponse{Tasks: batch}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(taskBatchSize, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, batch[len(batch)-1].GetTaskId()+1)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{last}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(1, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(taskBatchSize+1), scavenger.stats.task.nDeleted)
+}
+
+func TestScavengerClassicReachesLaterSubqueueWithoutDeletingFirst(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.maxTasksPerJob = 1
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 3)
+	key := classicKey(info)
+	live := testTask(10, 0, false)
+	expired := testTask(20, 0, true)
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 0, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{live}}, nil,
+		),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 1, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{live}}, nil,
+		),
+		mgr.EXPECT().GetTasks(gomock.Any(), classicGetRequest(key, 2, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxTaskID: 21,
+			Subqueue:           2,
+			Limit:              1,
+		}).Return(1, nil),
+	)
+
+	require.Equal(t, handlerStatusDefer, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}

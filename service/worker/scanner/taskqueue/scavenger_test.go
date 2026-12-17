@@ -482,6 +482,99 @@ func TestFairScavengerSQLIntegration(t *testing.T) {
 	require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
 }
 
+func TestClassicScavengerSQLScansAllSubqueues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		liveInLast  bool
+		expectAlive bool
+	}{
+		{name: "expired in non-zero subqueue is deleted with idle metadata"},
+		{name: "live task in non-zero subqueue keeps queue metadata", liveInLast: true, expectAlive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			classicMgr, _ := newSQLiteTaskManagers(t)
+			ctx := t.Context()
+			namespaceID := uuid.NewString()
+			taskQueueName := "classic-sql-subqueues"
+			taskQueueInfo := &persistencespb.TaskQueueInfo{
+				NamespaceId:    namespaceID,
+				Name:           taskQueueName,
+				TaskType:       enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				Kind:           enumspb.TASK_QUEUE_KIND_NORMAL,
+				LastUpdateTime: timestamppb.New(time.Now().Add(-72 * time.Hour)),
+				Subqueues: []*persistencespb.SubqueueInfo{
+					{Key: &persistencespb.SubqueueKey{Priority: 3}},
+					{Key: &persistencespb.SubqueueKey{Priority: 1}},
+				},
+			}
+			_, err := classicMgr.CreateTaskQueue(ctx, &p.CreateTaskQueueRequest{
+				RangeID:       7,
+				TaskQueueInfo: taskQueueInfo,
+			})
+			require.NoError(t, err)
+
+			var tasks []*persistencespb.AllocatedTaskInfo
+			var subqueues []int
+			if tc.liveInLast {
+				tasks = append(tasks, testTask(1, 0, true))
+				subqueues = append(subqueues, 0)
+			}
+			if tc.liveInLast {
+				tasks = append(tasks, testTask(20, 0, false))
+			} else {
+				tasks = append(tasks, testTask(20, 0, true))
+			}
+			subqueues = append(subqueues, 1)
+			_, err = classicMgr.CreateTasks(ctx, &p.CreateTasksRequest{
+				TaskQueueInfo: &p.PersistedTaskQueueInfo{RangeID: 7, Data: taskQueueInfo},
+				Tasks:         tasks,
+				Subqueues:     subqueues,
+			})
+			require.NoError(t, err)
+
+			scavenger := NewScavenger(classicMgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+			scavenger.pollInterval = time.Millisecond
+			scavenger.Start()
+			select {
+			case <-scavenger.stopC:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for scavenger to finish")
+			}
+
+			resp, err := classicMgr.GetTasks(ctx, &p.GetTasksRequest{
+				NamespaceID:        namespaceID,
+				TaskQueue:          taskQueueName,
+				TaskType:           enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				InclusiveMinTaskID: 0,
+				ExclusiveMaxTaskID: math.MaxInt64,
+				Subqueue:           1,
+				PageSize:           taskBatchSize,
+			})
+			require.NoError(t, err)
+			if tc.expectAlive {
+				require.Len(t, resp.Tasks, 1)
+				require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
+			} else {
+				require.Empty(t, resp.Tasks)
+			}
+
+			_, err = classicMgr.GetTaskQueue(ctx, &p.GetTaskQueueRequest{
+				NamespaceID: namespaceID,
+				TaskQueue:   taskQueueName,
+				TaskType:    enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			})
+			if tc.expectAlive {
+				require.NoError(t, err)
+			} else {
+				var notFound *serviceerror.NotFound
+				require.ErrorAs(t, err, &notFound)
+			}
+		})
+	}
+}
+
 func TestFairScavengerSQLDeletesExpiredPrefixBeforeLiveTask(t *testing.T) {
 	t.Parallel()
 	_, fairMgr := newSQLiteTaskManagers(t)
