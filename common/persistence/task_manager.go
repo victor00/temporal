@@ -194,6 +194,10 @@ func (m *taskManagerImpl) CreateTasks(
 			tasks[i].Subqueue = request.Subqueues[i]
 		}
 	}
+	expiryTime := taskQueueInfo.GetExpiryTime()
+	if taskQueueInfo.GetExclusiveWorkerAssignment() != nil {
+		expiryTime = nil
+	}
 	internalRequest := &InternalCreateTasksRequest{
 		NamespaceID:    taskQueueInfo.GetNamespaceId(),
 		TaskQueue:      taskQueueInfo.GetName(),
@@ -202,6 +206,8 @@ func (m *taskManagerImpl) CreateTasks(
 		TaskQueueInfo:  taskQueueInfoBlob,
 		Tasks:          tasks,
 		UpdateMetadata: request.UpdateMetadata,
+		TaskQueueKind:  taskQueueInfo.GetKind(),
+		ExpiryTime:     expiryTime,
 	}
 	return m.taskStore.CreateTasks(ctx, internalRequest)
 }

@@ -312,6 +312,8 @@ type (
 		TaskQueueInfo  *commonpb.DataBlob
 		Tasks          []*InternalCreateTask `json:",omitempty"`
 		UpdateMetadata bool
+		TaskQueueKind  enumspb.TaskQueueKind
+		ExpiryTime     *timestamppb.Timestamp
 	}
 
 	InternalCreateTask struct {

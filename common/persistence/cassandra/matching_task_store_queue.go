@@ -65,6 +65,10 @@ const (
 		`(namespace_id, task_queue_name, task_queue_type, type, pass, task_id, range_id, task_queue, task_queue_encoding) ` +
 		`VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?) IF NOT EXISTS`
 
+	templateInsertTaskQueueQueryWithTTL = `INSERT INTO tasks_v2 ` +
+		`(namespace_id, task_queue_name, task_queue_type, type, pass, task_id, range_id, task_queue, task_queue_encoding) ` +
+		`VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?) IF NOT EXISTS USING TTL ?`
+
 	templateUpdateTaskQueueQuery = `UPDATE tasks_v2 SET ` +
 		`range_id = ?, ` +
 		`task_queue = ?, ` +
@@ -81,6 +85,16 @@ const (
 	// the range_id without updating the metadata blob. Used for write
 	// fencing on task appends when a full metadata update is not needed.
 	templateCheckRangeIDQuery = `UPDATE tasks_v2 SET ` +
+		`range_id = ? ` +
+		`WHERE namespace_id = ? ` +
+		`AND task_queue_name = ? ` +
+		`AND task_queue_type = ? ` +
+		`AND type = ? ` +
+		`AND pass = 0 ` +
+		`AND task_id = ? ` +
+		`IF range_id = ?`
+
+	templateCheckRangeIDQueryWithTTL = `UPDATE tasks_v2 USING TTL ? SET ` +
 		`range_id = ? ` +
 		`WHERE namespace_id = ? ` +
 		`AND task_queue_name = ? ` +
@@ -126,16 +140,8 @@ func (d *taskQueueStore) CreateTaskQueue(
 	ctx context.Context,
 	request *p.InternalCreateTaskQueueRequest,
 ) error {
-	query := d.Session.Query(switchTasksTable(templateInsertTaskQueueQuery, d.version),
-		request.NamespaceID,
-		request.TaskQueue,
-		request.TaskType,
-		rowTypeTaskQueue,
-		taskQueueTaskID,
-		request.RangeID,
-		request.TaskQueueInfo.Data,
-		request.TaskQueueInfo.EncodingType.String(),
-	).WithContext(ctx)
+	queryText, args := d.createTaskQueueQuery(request)
+	query := d.Session.Query(queryText, args...).WithContext(ctx)
 
 	previous := make(map[string]any)
 	applied, err := query.MapScanCAS(previous)
@@ -152,6 +158,27 @@ func (d *taskQueueStore) CreateTaskQueue(
 	}
 
 	return nil
+}
+
+func (d *taskQueueStore) createTaskQueueQuery(
+	request *p.InternalCreateTaskQueueRequest,
+) (string, []any) {
+	queryText := templateInsertTaskQueueQuery
+	args := []any{
+		request.NamespaceID,
+		request.TaskQueue,
+		request.TaskType,
+		rowTypeTaskQueue,
+		taskQueueTaskID,
+		request.RangeID,
+		request.TaskQueueInfo.Data,
+		request.TaskQueueInfo.EncodingType.String(),
+	}
+	if request.TaskQueueKind == enumspb.TASK_QUEUE_KIND_STICKY {
+		queryText = templateInsertTaskQueueQueryWithTTL
+		args = append(args, stickyTaskQueueMetadataTTL(request.ExpiryTime, time.Now()))
+	}
+	return switchTasksTable(queryText, d.version), args
 }
 
 func (d *taskQueueStore) GetTaskQueue(
@@ -254,10 +281,68 @@ func (d *taskQueueStore) UpdateTaskQueue(
 // single-session worker's queue keeps its metadata, which records its exclusive worker assignment, so reloading the
 // queue cannot let the same stable identity acquire another workflow.
 func stickyTaskQueueMetadataTTL(expiryTime *timestamppb.Timestamp, now time.Time) int64 {
-	if expiryTime == nil {
+	if expiryTime == nil || expiryTime.AsTime().IsZero() {
 		return 0
 	}
-	return min(convert.Int64Ceil(timestamp.TimeValue(expiryTime).Sub(now).Seconds()), maxCassandraTTL)
+	ttl := convert.Int64Ceil(timestamp.TimeValue(expiryTime).Sub(now).Seconds())
+	return min(max(ttl, 1), maxCassandraTTL)
+}
+
+func (d *taskQueueStore) createTasksMetadataQuery(
+	request *p.InternalCreateTasksRequest,
+	namespaceID string,
+	taskQueue string,
+	taskQueueType enumspb.TaskQueueType,
+) (string, []any) {
+	if request.TaskQueueKind == enumspb.TASK_QUEUE_KIND_STICKY {
+		expiryTTL := stickyTaskQueueMetadataTTL(request.ExpiryTime, time.Now())
+		if request.UpdateMetadata {
+			return switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart2, d.version), []any{
+				expiryTTL,
+				request.RangeID,
+				request.TaskQueueInfo.Data,
+				request.TaskQueueInfo.EncodingType.String(),
+				namespaceID,
+				taskQueue,
+				taskQueueType,
+				rowTypeTaskQueue,
+				taskQueueTaskID,
+				request.RangeID,
+			}
+		}
+		return switchTasksTable(templateCheckRangeIDQueryWithTTL, d.version), []any{
+			expiryTTL,
+			request.RangeID,
+			namespaceID,
+			taskQueue,
+			taskQueueType,
+			rowTypeTaskQueue,
+			taskQueueTaskID,
+			request.RangeID,
+		}
+	}
+	if request.UpdateMetadata {
+		return switchTasksTable(templateUpdateTaskQueueQuery, d.version), []any{
+			request.RangeID,
+			request.TaskQueueInfo.Data,
+			request.TaskQueueInfo.EncodingType.String(),
+			namespaceID,
+			taskQueue,
+			taskQueueType,
+			rowTypeTaskQueue,
+			taskQueueTaskID,
+			request.RangeID,
+		}
+	}
+	return switchTasksTable(templateCheckRangeIDQuery, d.version), []any{
+		request.RangeID,
+		namespaceID,
+		taskQueue,
+		taskQueueType,
+		rowTypeTaskQueue,
+		taskQueueTaskID,
+		request.RangeID,
+	}
 }
 
 func (d *taskQueueStore) ListTaskQueue(
