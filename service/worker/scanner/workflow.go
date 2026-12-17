@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -143,9 +144,10 @@ func TaskQueueScavengerActivity(
 	activityCtx context.Context,
 ) error {
 	ctx := activityCtx.Value(scannerContextKey).(scannerContext)
-	scavenger := taskqueue.NewScavenger(ctx.taskManager, ctx.metricsHandler, ctx.logger)
+	scavenger := taskqueue.NewScavenger(ctx.taskManager, ctx.fairTaskManager, ctx.metricsHandler, ctx.logger)
 	ctx.logger.Info("Starting task queue scavenger")
 	scavenger.Start()
+	heartbeatInterval := cmp.Or(ctx.taskQueueScavengerHeartbeatInterval, tlScavengerHBInterval)
 	for scavenger.Alive() {
 		activity.RecordHeartbeat(activityCtx)
 		if activityCtx.Err() != nil {
@@ -153,7 +155,7 @@ func TaskQueueScavengerActivity(
 			scavenger.Stop()
 			return activityCtx.Err()
 		}
-		time.Sleep(tlScavengerHBInterval)
+		time.Sleep(heartbeatInterval)
 	}
 	return nil
 }

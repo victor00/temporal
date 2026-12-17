@@ -88,6 +88,7 @@ type (
 		metricsHandler     metrics.Handler
 		executionManager   persistence.ExecutionManager
 		taskManager        persistence.TaskManager
+		fairTaskManager    persistence.FairTaskManager
 		visibilityManager  manager.VisibilityManager
 		metadataManager    persistence.MetadataManager
 		historyClient      historyservice.HistoryServiceClient
@@ -97,6 +98,8 @@ type (
 		currentClusterName string
 		hostInfo           membership.HostInfo
 		serializer         serialization.Serializer
+
+		taskQueueScavengerHeartbeatInterval time.Duration
 	}
 
 	// Scanner is the background sub-system that does full scans
@@ -124,6 +127,7 @@ func New(
 	metadataManager persistence.MetadataManager,
 	visibilityManager manager.VisibilityManager,
 	taskManager persistence.TaskManager,
+	fairTaskManager persistence.FairTaskManager,
 	historyClient historyservice.HistoryServiceClient,
 	adminClient adminservice.AdminServiceClient,
 	matchingClient matchingservice.MatchingServiceClient,
@@ -140,6 +144,7 @@ func New(
 			metricsHandler:     metricsHandler,
 			executionManager:   executionManager,
 			taskManager:        taskManager,
+			fairTaskManager:    fairTaskManager,
 			visibilityManager:  visibilityManager,
 			metadataManager:    metadataManager,
 			historyClient:      historyClient,

@@ -1,6 +1,7 @@
 package taskqueue
 
 import (
+	"errors"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -36,14 +37,19 @@ const scannerTaskQueuePrefix = "temporal-sys-tl-scanner"
 //   - Delete the entire batch of tasks
 //   - If the number of tasks retrieved is less than batchSize, there are no more tasks in the task queue
 //     Try deleting the task queue if its idle
-func (s *Scavenger) deleteHandler(key *p.TaskQueueKey, state *taskQueueState) handlerStatus {
+func (s *Scavenger) deleteHandler(store scavengerStore, key *p.TaskQueueKey, state *taskQueueState) handlerStatus {
 	var err error
 	var nProcessed, nDeleted int
 
 	defer func() { s.deleteHandlerLog(key, state, nProcessed, nDeleted, err) }()
 
-	for nProcessed < maxTasksPerJob {
-		resp, err1 := s.getTasks(s.lifecycleCtx, key, taskBatchSize)
+	if store.fair {
+		return s.deleteFairHandler(store, key, state, &nProcessed, &nDeleted, &err)
+	}
+
+	limit := s.jobLimit()
+	for nProcessed < limit {
+		resp, err1 := s.getTasks(s.lifecycleCtx, store, key, 0, taskBatchSize)
 		if err1 != nil {
 			err = err1
 			return handlerStatusErr
@@ -51,7 +57,7 @@ func (s *Scavenger) deleteHandler(key *p.TaskQueueKey, state *taskQueueState) ha
 
 		nTasks := len(resp.Tasks)
 		if nTasks == 0 {
-			s.tryDeleteTaskQueue(key, state)
+			s.tryDeleteTaskQueue(store, key, state)
 			return handlerStatusDone
 		}
 
@@ -63,13 +69,13 @@ func (s *Scavenger) deleteHandler(key *p.TaskQueueKey, state *taskQueueState) ha
 		}
 
 		lastTaskID := resp.Tasks[nTasks-1].GetTaskId()
-		if _, err = s.completeTasks(s.lifecycleCtx, key, lastTaskID+1, nTasks); err != nil {
+		if _, err = s.completeTasks(s.lifecycleCtx, store, key, 0, lastTaskID+1, nTasks); err != nil {
 			return handlerStatusErr
 		}
 
 		nDeleted += nTasks
 		if nTasks < taskBatchSize {
-			s.tryDeleteTaskQueue(key, state)
+			s.tryDeleteTaskQueue(store, key, state)
 			return handlerStatusDone
 		}
 	}
@@ -77,7 +83,93 @@ func (s *Scavenger) deleteHandler(key *p.TaskQueueKey, state *taskQueueState) ha
 	return handlerStatusDefer
 }
 
-func (s *Scavenger) tryDeleteTaskQueue(key *p.TaskQueueKey, state *taskQueueState) {
+func (s *Scavenger) deleteFairHandler(
+	store scavengerStore,
+	key *p.TaskQueueKey,
+	state *taskQueueState,
+	nProcessed *int,
+	nDeleted *int,
+	err *error,
+) handlerStatus {
+	// Fair passes are stride-scheduled and not monotonic with wall-clock time. Scan
+	// only queues idle for the metadata grace period, when no matching owner can be
+	// writing a lower pass. Matching refreshes LastUpdateTime while it owns a queue
+	// and increments the range id when it takes ownership again.
+	if time.Since(state.lastUpdated) < taskQueueGracePeriod {
+		return handlerStatusDone
+	}
+
+	hasLiveTasks := false
+	limit := s.jobLimit()
+	for subqueue := 0; subqueue < state.subqueueCount && *nProcessed < limit; subqueue++ {
+		for *nProcessed < limit {
+			resp, err1 := s.getFairTasks(s.lifecycleCtx, store, key, subqueue, taskBatchSize)
+			if err1 != nil {
+				*err = err1
+				return handlerStatusErr
+			}
+
+			nTasks := len(resp.Tasks)
+			if nTasks == 0 {
+				break
+			}
+
+			live := false
+			for _, task := range resp.Tasks {
+				*nProcessed++
+				if !matching.IsTaskExpired(task) {
+					live = true
+					break
+				}
+			}
+			if live {
+				hasLiveTasks = true
+				break
+			}
+
+			lastTask := resp.Tasks[nTasks-1]
+			n, err1 := s.completeFairTasks(
+				s.lifecycleCtx,
+				store,
+				key,
+				subqueue,
+				lastTask.GetTaskPass(),
+				lastTask.GetTaskId()+1,
+				nTasks,
+				state.rangeID,
+			)
+			if err1 != nil {
+				if _, ok := errors.AsType[*p.ConditionFailedError](err1); ok {
+					return handlerStatusDone
+				}
+				*err = err1
+				return handlerStatusErr
+			}
+
+			deleted := n
+			if deleted == p.UnknownNumRowsAffected {
+				// Cassandra cannot report row counts; all rows below the watermark were deleted.
+				deleted = nTasks
+			}
+			*nDeleted += deleted
+			complete := n == p.UnknownNumRowsAffected || n >= nTasks
+			if nTasks < taskBatchSize && complete {
+				break
+			}
+		}
+	}
+
+	if *nProcessed >= limit {
+		return handlerStatusDefer
+	}
+	if hasLiveTasks {
+		return handlerStatusDone
+	}
+	s.tryDeleteTaskQueue(store, key, state)
+	return handlerStatusDone
+}
+
+func (s *Scavenger) tryDeleteTaskQueue(store scavengerStore, key *p.TaskQueueKey, state *taskQueueState) {
 	if state.retainMetadata || strings.HasPrefix(key.TaskQueueName, scannerTaskQueuePrefix) {
 		return
 	}
@@ -94,7 +186,7 @@ func (s *Scavenger) tryDeleteTaskQueue(key *p.TaskQueueKey, state *taskQueueStat
 	//     of idle timeout). If any new host has to take ownership of this at this time, it can only
 	//     do so by updating the rangeID
 	//   - deleteTaskQueue is a conditional delete where condition is the rangeID
-	if err := s.deleteTaskQueue(s.lifecycleCtx, key, state.rangeID); err != nil {
+	if err := s.deleteTaskQueue(s.lifecycleCtx, store, key, state.rangeID); err != nil {
 		s.logger.Error("deleteTaskQueue error", tag.Error(err))
 		return
 	}

@@ -44,7 +44,7 @@ func (s *ScavengerTestSuite) SetupTest() {
 	s.taskQueueTable = &mockTaskQueueTable{}
 	s.taskTables = make(map[string]*mockTaskTable)
 	logger := log.NewTestLogger()
-	s.scvgr = NewScavenger(s.taskMgr, metrics.NoopMetricsHandler, logger)
+	s.scvgr = NewScavenger(s.taskMgr, nil, metrics.NoopMetricsHandler, logger)
 	maxTasksPerJob = 4
 	executorPollInterval = time.Millisecond * 50
 }
@@ -227,7 +227,7 @@ func TestSingleSessionMetadataCleanup(t *testing.T) {
 					t.Parallel()
 					tv := testvars.New(t)
 					manager := p.NewMockTaskManager(gomock.NewController(t))
-					scavenger := NewScavenger(manager, metrics.NoopMetricsHandler, log.NewTestLogger())
+					scavenger := NewScavenger(manager, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
 					t.Cleanup(scavenger.lifecycleCancel)
 					info := &p.PersistedTaskQueueInfo{
 						RangeID: 7,
@@ -266,4 +266,52 @@ func TestSingleSessionMetadataCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScavengerRunsClassicAndFairStores(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	classicMgr := p.NewMockTaskManager(ctrl)
+	fairMgr := p.NewMockTaskManager(ctrl)
+	var fair p.FairTaskManager = fairMgr
+	scavenger := NewScavenger(classicMgr, fair, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.pollInterval = 10 * time.Millisecond
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	classicInfo := newSubqueueTaskQueueInfo(7, 1)
+	fairInfo := newSubqueueTaskQueueInfo(8, 1)
+	fairInfo.Data.Name = "fair-test-task-queue"
+
+	classicMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		&p.ListTaskQueueResponse{Items: []*p.PersistedTaskQueueInfo{classicInfo}}, nil,
+	)
+	classicMgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(&p.GetTasksResponse{}, nil)
+	classicMgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+		TaskQueue: &p.TaskQueueKey{
+			NamespaceID:   classicInfo.Data.NamespaceId,
+			TaskQueueName: classicInfo.Data.Name,
+			TaskQueueType: classicInfo.Data.TaskType,
+		},
+		RangeID: 7,
+	}).Return(nil)
+
+	fairMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		&p.ListTaskQueueResponse{Items: []*p.PersistedTaskQueueInfo{fairInfo}}, nil,
+	)
+	fairMgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(&p.GetTasksResponse{}, nil)
+	fairMgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+		TaskQueue: &p.TaskQueueKey{
+			NamespaceID:   fairInfo.Data.NamespaceId,
+			TaskQueueName: fairInfo.Data.Name,
+			TaskQueueType: fairInfo.Data.TaskType,
+		},
+		RangeID: 8,
+	}).Return(nil)
+
+	scavenger.Start()
+	select {
+	case <-scavenger.stopC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scavenger to finish")
+	}
+	require.Equal(t, int64(2), scavenger.stats.taskqueue.nDeleted)
 }

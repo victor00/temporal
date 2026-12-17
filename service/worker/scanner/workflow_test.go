@@ -56,18 +56,48 @@ func (s *scannerWorkflowTestSuite) TestScavengerActivity() {
 	mockResource.TaskMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(&p.ListTaskQueueResponse{}, nil)
 
 	ctx := scannerContext{
-		logger:           mockResource.GetLogger(),
-		metricsHandler:   mockResource.GetMetricsHandler(),
-		executionManager: mockResource.GetExecutionManager(),
-		taskManager:      mockResource.GetTaskManager(),
-		historyClient:    mockResource.GetHistoryClient(),
-		hostInfo:         mockResource.GetHostInfo(),
+		logger:                              mockResource.GetLogger(),
+		metricsHandler:                      mockResource.GetMetricsHandler(),
+		executionManager:                    mockResource.GetExecutionManager(),
+		taskManager:                         mockResource.GetTaskManager(),
+		historyClient:                       mockResource.GetHistoryClient(),
+		hostInfo:                            mockResource.GetHostInfo(),
+		taskQueueScavengerHeartbeatInterval: time.Millisecond * 10,
 	}
 	env.SetTestTimeout(time.Second * 5)
 	env.SetWorkerOptions(worker.Options{
 		BackgroundActivityContext: context.WithValue(context.Background(), scannerContextKey, ctx),
 	})
-	tlScavengerHBInterval = time.Millisecond * 10
+	_, err := env.ExecuteActivity(taskQueueScavengerActivityName)
+	s.NoError(err)
+}
+
+func (s *scannerWorkflowTestSuite) TestScavengerActivityWithFairTaskManager() {
+	env := s.NewTestActivityEnvironment()
+	s.registerActivities(env)
+	controller := gomock.NewController(s.T())
+	defer controller.Finish()
+	mockResource := resourcetest.NewTest(controller, primitives.WorkerService)
+
+	mockResource.TaskMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(&p.ListTaskQueueResponse{}, nil)
+	mockFairTaskManager := p.NewMockTaskManager(controller)
+	var fairTaskManager p.FairTaskManager = mockFairTaskManager
+	mockFairTaskManager.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(&p.ListTaskQueueResponse{}, nil)
+
+	ctx := scannerContext{
+		logger:                              mockResource.GetLogger(),
+		metricsHandler:                      mockResource.GetMetricsHandler(),
+		executionManager:                    mockResource.GetExecutionManager(),
+		taskManager:                         mockResource.GetTaskManager(),
+		fairTaskManager:                     fairTaskManager,
+		historyClient:                       mockResource.GetHistoryClient(),
+		hostInfo:                            mockResource.GetHostInfo(),
+		taskQueueScavengerHeartbeatInterval: time.Millisecond * 10,
+	}
+	env.SetTestTimeout(time.Second * 5)
+	env.SetWorkerOptions(worker.Options{
+		BackgroundActivityContext: context.WithValue(context.Background(), scannerContextKey, ctx),
+	})
 	_, err := env.ExecuteActivity(taskQueueScavengerActivityName)
 	s.NoError(err)
 }
