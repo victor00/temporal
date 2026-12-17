@@ -532,3 +532,24 @@ func TestFairScavengerDefersBeforeDoneWhenLiveTaskAndLimitReached(t *testing.T) 
 
 	require.Equal(t, handlerStatusDefer, scavenger.newTask(info).Run())
 }
+
+func TestFairScavengerStopsAtLiveTaskBeforeHigherPassExpired(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	live := testTask(10, 1, false)
+	expiredBehindLive := testTask(20, 2, true)
+	// The persistence interface only deletes a prefix ordered by (pass, task ID),
+	// so an expired task behind a live task cannot be deleted without deleting the live task.
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{live, expiredBehindLive}}, nil,
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
