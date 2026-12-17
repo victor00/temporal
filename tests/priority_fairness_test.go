@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/tests/testcore"
@@ -169,8 +170,8 @@ func (s *PrioritySuite) TestStickyInteraction_SinglePartition() {
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
 	)
 
-	describeSticky := func() (*adminservice.DescribeTaskQueuePartitionResponse, error) {
-		return env.AdminClient().DescribeTaskQueuePartition(s.Context(), &adminservice.DescribeTaskQueuePartitionRequest{
+	describeSticky := func(ctx context.Context) (*adminservice.DescribeTaskQueuePartitionResponse, error) {
+		return env.AdminClient().DescribeTaskQueuePartition(ctx, &adminservice.DescribeTaskQueuePartitionRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
 				TaskQueue:     env.Tv().TaskQueue().Name,
@@ -194,7 +195,7 @@ func (s *PrioritySuite) TestStickyInteraction_SinglePartition() {
 	go stickyPoller.HandleTask(env.Tv(), taskpoller.DrainWorkflowTask, taskpoller.WithContext(stickyCtx)) // nolint:errcheck
 	// wait for poll to reach matching service and load the queue
 	s.EventuallyWithT(func(c *assert.CollectT) {
-		res, err := describeSticky()
+		res, err := describeSticky(s.Context())
 		require.NoError(c, err)
 		require.NotEmpty(c, res.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetPollers())
 	}, 5*time.Second, 10*time.Millisecond)
@@ -246,7 +247,7 @@ func (s *PrioritySuite) TestStickyInteraction_SinglePartition() {
 	// after 1 millisecond, we should have N tasks queued on the sticky queue at normal priority
 	s.T().Log("checking sticky backlog")
 	s.EventuallyWithT(func(c *assert.CollectT) {
-		res, err := describeSticky()
+		res, err := describeSticky(s.Context())
 		require.NoError(c, err)
 		require.EqualValues(c, N, res.VersionsInfoInternal[""].PhysicalTaskQueueInfo.TaskQueueStats.ApproximateBacklogCount)
 	}, 5*time.Second, 10*time.Millisecond)
@@ -433,6 +434,136 @@ func (s *FairnessSuite) Test_Activity_Basic() {
 	u := unfairness(runs)
 	s.T().Log("unfairness:", u)
 	s.Less(u, 1.0)
+}
+
+func (s *FairnessSuite) testStickyWorkflowFairness(stickyFairnessEnabled bool) {
+	const N = 4
+
+	env := s.newTestEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnableStickyFairness, stickyFairnessEnabled),
+	)
+	stickyQueue := env.Tv().StickyTaskQueue()
+
+	describeSticky := func(ctx context.Context) (*adminservice.DescribeTaskQueuePartitionResponse, error) {
+		return env.AdminClient().DescribeTaskQueuePartition(ctx, &adminservice.DescribeTaskQueuePartitionRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+				TaskQueue:     env.Tv().TaskQueue().Name,
+				TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				PartitionId:   &taskqueuespb.TaskQueuePartition_StickyName{StickyName: stickyQueue.Name},
+			},
+			BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+		})
+	}
+
+	// Load the sticky queue and confirm the configured fairness mode.
+	stickyPoller := env.TaskPoller().PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+		TaskQueue: stickyQueue,
+	})
+	stickyCtx, stickyCancel := context.WithCancel(s.Context())
+	defer stickyCancel()
+	stickyStopped := make(chan error, 1)
+	go func() {
+		_, err := stickyPoller.HandleTask(env.Tv(), taskpoller.DrainWorkflowTask, taskpoller.WithContext(stickyCtx))
+		stickyStopped <- err
+	}()
+	s.Await(func(s *FairnessSuite) {
+		res, err := describeSticky(s.Context())
+		s.NoError(err)
+		s.NotEmpty(res.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetPollers())
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+	stickyCancel()
+	var stickyPollErr error
+	s.AwaitTrue(func() bool {
+		select {
+		case stickyPollErr = <-stickyStopped:
+			return true
+		default:
+			return false
+		}
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+	s.T().Log("sticky poller stopped", stickyPollErr)
+
+	desc, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+		Namespace:              env.Namespace().String(),
+		TaskQueue:              stickyQueue,
+		TaskQueueType:          enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		IncludeTaskQueueStatus: true,
+	})
+	s.NoError(err)
+	s.Equal(stickyFairnessEnabled, desc.GetFairnessEnabled())
+
+	items := []struct {
+		key  string
+		wfid string
+	}{
+		{key: "hot", wfid: "hot0"},
+		{key: "hot", wfid: "hot1"},
+		{key: "cold", wfid: "cold0"},
+		{key: "cold", wfid: "cold1"},
+	}
+	for i, item := range items {
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			Namespace:    env.Namespace().String(),
+			WorkflowId:   item.wfid,
+			WorkflowType: env.Tv().WorkflowType(),
+			TaskQueue:    env.Tv().TaskQueue(),
+			Priority:     &commonpb.Priority{FairnessKey: item.key},
+		})
+		s.NoError(err)
+
+		_, err = env.TaskPoller().PollAndHandleWorkflowTask(
+			env.Tv(),
+			func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				s.Equal(item.wfid, task.GetWorkflowExecution().GetWorkflowId())
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+						Attributes: &commandpb.Command_StartTimerCommandAttributes{
+							StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+								TimerId:            uuid.NewString(),
+								StartToFireTimeout: durationpb.New(time.Millisecond),
+							},
+						},
+					}},
+					StickyAttributes: env.Tv().StickyExecutionAttributes(10 * time.Second),
+				}, nil
+			},
+			taskpoller.WithContext(s.Context()),
+		)
+		s.NoError(err)
+
+		s.Await(func(s *FairnessSuite) {
+			res, err := describeSticky(s.Context())
+			s.NoError(err)
+			s.EqualValues(i+1, res.VersionsInfoInternal[""].PhysicalTaskQueueInfo.TaskQueueStats.ApproximateBacklogCount)
+		}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+	}
+
+	var order []string
+	for range N {
+		_, err := env.TaskPoller().PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+			TaskQueue: stickyQueue,
+		}).HandleTask(env.Tv(), func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			order = append(order, task.GetWorkflowExecution().GetWorkflowId())
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+		}, taskpoller.WithContext(s.Context()))
+		s.NoError(err)
+	}
+
+	expected := []string{"hot0", "hot1", "cold0", "cold1"}
+	if stickyFairnessEnabled {
+		expected = []string{"hot0", "cold0", "hot1", "cold1"}
+	}
+	s.Equal(expected, order)
+}
+
+func (s *FairnessSuite) TestStickyWorkflowFairnessEnabled() {
+	s.testStickyWorkflowFairness(true)
+}
+
+func (s *FairnessSuite) TestStickyWorkflowFairnessDisabled() {
+	s.testStickyWorkflowFairness(false)
 }
 
 func unfairness(vs []int) float64 {
