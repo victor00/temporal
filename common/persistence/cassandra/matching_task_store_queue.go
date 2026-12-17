@@ -277,9 +277,9 @@ func (d *taskQueueStore) UpdateTaskQueue(
 	return &p.UpdateTaskQueueResponse{}, nil
 }
 
-// stickyTaskQueueMetadataTTL returns the Cassandra TTL of a sticky queue's metadata row. A nil expiry means no TTL: a
-// single-session worker's queue keeps its metadata, which records its exclusive worker assignment, so reloading the
-// queue cannot let the same stable identity acquire another workflow.
+// stickyTaskQueueMetadataTTL returns the Cassandra TTL of a sticky queue's metadata row. A nil or zero expiry means no
+// TTL: a single-session worker's queue keeps its metadata, which records its exclusive worker assignment, so reloading
+// the queue cannot let the same stable identity acquire another workflow.
 func stickyTaskQueueMetadataTTL(expiryTime *timestamppb.Timestamp, now time.Time) int64 {
 	if expiryTime == nil || expiryTime.AsTime().IsZero() {
 		return 0
