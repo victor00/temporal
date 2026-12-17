@@ -328,8 +328,9 @@ func TestScavengerRunsClassicAndFairStores(t *testing.T) {
 }
 
 type recordingExecutor struct {
-	tasks  []executor.Task
-	reject bool
+	tasks       []executor.Task
+	reject      bool
+	outstanding int64
 }
 
 func (e *recordingExecutor) Start() {}
@@ -341,7 +342,7 @@ func (e *recordingExecutor) Submit(task executor.Task) bool {
 	e.tasks = append(e.tasks, task)
 	return true
 }
-func (e *recordingExecutor) TaskCount() int64 { return 0 }
+func (e *recordingExecutor) TaskCount() int64 { return e.outstanding }
 
 func TestScavengerContinuesToNextStoreAfterListError(t *testing.T) {
 	t.Parallel()
@@ -560,4 +561,24 @@ func TestScavengerStopsWhenExecutorRejectsTask(t *testing.T) {
 	)
 	scavenger.run()
 	require.Empty(t, recorder.tasks)
+}
+
+func TestScavengerStartIgnoresNonInitializedState(t *testing.T) {
+	t.Parallel()
+	scavenger := NewScavenger(nil, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.status.Store(common.DaemonStatusStopped)
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	scavenger.Start()
+	require.False(t, scavenger.Alive())
+}
+
+func TestScavengerAwaitExecutorStopsOnStop(t *testing.T) {
+	t.Parallel()
+	scavenger := NewScavenger(nil, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+	scavenger.executor = &recordingExecutor{outstanding: 1}
+	close(scavenger.stopC)
+
+	scavenger.awaitExecutor()
 }

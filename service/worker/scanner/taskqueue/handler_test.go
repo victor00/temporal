@@ -973,3 +973,48 @@ func TestFairScavengerStopsOnRangeIDConditionFailureInSecondSubqueue(t *testing.
 	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
 	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
 }
+
+func TestScavengerClassicReturnsErrWhenGetTasksFails(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(nil, errTest)
+
+	require.Equal(t, handlerStatusErr, scavenger.newTask(info).Run())
+}
+
+func TestScavengerClassicReturnsErrWhenCompleteFails(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, errTest)
+
+	require.Equal(t, handlerStatusErr, scavenger.newTask(info).Run())
+}
+
+func TestScavengerClassicKeepsQueueWithinGracePeriod(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	scavenger := NewScavenger(mgr, nil, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	info.Data.LastUpdateTime = timestamppb.New(time.Now().Add(-time.Hour))
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(&p.GetTasksResponse{}, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.taskqueue.nDeleted)
+}
