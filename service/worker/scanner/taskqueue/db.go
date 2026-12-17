@@ -103,6 +103,8 @@ func (s *Scavenger) getFairTasks(
 	store scavengerStore,
 	key *p.TaskQueueKey,
 	subqueue int,
+	minPass int64,
+	minTaskID int64,
 	batchSize int,
 ) (*p.GetTasksResponse, error) {
 	var err error
@@ -112,8 +114,8 @@ func (s *Scavenger) getFairTasks(
 			NamespaceID:        key.NamespaceID,
 			TaskQueue:          key.TaskQueueName,
 			TaskType:           key.TaskQueueType,
-			InclusiveMinPass:   1,
-			InclusiveMinTaskID: 0,
+			InclusiveMinPass:   minPass,
+			InclusiveMinTaskID: minTaskID,
 			ExclusiveMaxTaskID: math.MaxInt64,
 			Subqueue:           subqueue,
 			PageSize:           batchSize,
@@ -132,12 +134,17 @@ func (s *Scavenger) listTaskQueue(
 ) (*p.ListTaskQueueResponse, error) {
 	var err error
 	var resp *p.ListTaskQueueResponse
-	err = s.retryForever(func() error {
+	err = backoff.ThrottleRetry(func() error {
 		resp, err = store.db.ListTaskQueue(ctx, &p.ListTaskQueueRequest{
 			PageSize:  pageSize,
 			PageToken: pageToken,
 		})
 		return err
+	}, retryForeverPolicy, func(err error) bool {
+		if _, ok := errors.AsType[*serviceerror.Unimplemented](err); ok {
+			return false
+		}
+		return s.isRetryable(err)
 	})
 	return resp, err
 }

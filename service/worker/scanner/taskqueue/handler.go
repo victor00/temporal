@@ -91,6 +91,11 @@ func (s *Scavenger) deleteFairHandler(
 	nDeleted *int,
 	err *error,
 ) handlerStatus {
+	// ConditionRangeID == 0 disables the ownership fence in the stores. The scanner
+	// must only delete fair tasks with a range id read from ListTaskQueue.
+	if state.rangeID <= 0 {
+		return handlerStatusDone
+	}
 	// Fair passes are stride-scheduled and not monotonic with wall-clock time. Scan
 	// only queues idle for the metadata grace period, when no matching owner can be
 	// writing a lower pass. Matching refreshes LastUpdateTime while it owns a queue
@@ -99,11 +104,12 @@ func (s *Scavenger) deleteFairHandler(
 		return handlerStatusDone
 	}
 
-	hasLiveTasks := false
+	hasRemainingTasks := false
 	limit := s.jobLimit()
 	for subqueue := 0; subqueue < state.subqueueCount && *nProcessed < limit; subqueue++ {
+		minPass, minTaskID := int64(1), int64(0)
 		for *nProcessed < limit {
-			resp, err1 := s.getFairTasks(s.lifecycleCtx, store, key, subqueue, taskBatchSize)
+			resp, err1 := s.getFairTasks(s.lifecycleCtx, store, key, subqueue, minPass, minTaskID, taskBatchSize)
 			if err1 != nil {
 				*err = err1
 				return handlerStatusErr
@@ -114,16 +120,56 @@ func (s *Scavenger) deleteFairHandler(
 				break
 			}
 
-			live := false
-			for _, task := range resp.Tasks {
-				*nProcessed++
+			expiredCount := 0
+			liveIndex := -1
+			for i, task := range resp.Tasks {
 				if !matching.IsTaskExpired(task) {
-					live = true
+					liveIndex = i
 					break
 				}
+				expiredCount++
 			}
-			if live {
-				hasLiveTasks = true
+
+			if liveIndex >= 0 {
+				hasRemainingTasks = true
+				if expiredCount > 0 {
+					live := resp.Tasks[liveIndex]
+					n, err1 := s.completeFairTasks(
+						s.lifecycleCtx,
+						store,
+						key,
+						subqueue,
+						live.GetTaskPass(),
+						live.GetTaskId(),
+						expiredCount,
+						state.rangeID,
+					)
+					if err1 != nil {
+						if _, ok := errors.AsType[*p.ConditionFailedError](err1); ok {
+							return handlerStatusDone
+						}
+						*err = err1
+						return handlerStatusErr
+					}
+
+					deleted := n
+					if deleted == p.UnknownNumRowsAffected {
+						deleted = expiredCount
+					}
+					*nDeleted += deleted
+					*nProcessed += deleted
+					if deleted > 0 && deleted < expiredCount {
+						lastDeleted := resp.Tasks[deleted-1]
+						minPass, minTaskID = lastDeleted.GetTaskPass(), lastDeleted.GetTaskId()+1
+						continue
+					}
+					if deleted < expiredCount {
+						// No progress was made on the expired prefix; leave it for a later run.
+						*nProcessed++
+						break
+					}
+				}
+				*nProcessed++ // count the live task that stops this subqueue scan
 				break
 			}
 
@@ -152,8 +198,20 @@ func (s *Scavenger) deleteFairHandler(
 				deleted = nTasks
 			}
 			*nDeleted += deleted
-			complete := n == p.UnknownNumRowsAffected || n >= nTasks
-			if nTasks < taskBatchSize && complete {
+			if deleted < nTasks {
+				*nProcessed += deleted
+				if deleted == 0 {
+					hasRemainingTasks = true
+					break
+				}
+				lastDeleted := resp.Tasks[deleted-1]
+				minPass, minTaskID = lastDeleted.GetTaskPass(), lastDeleted.GetTaskId()+1
+				continue
+			}
+
+			*nProcessed += nTasks
+			minPass, minTaskID = lastTask.GetTaskPass(), lastTask.GetTaskId()+1
+			if nTasks < taskBatchSize {
 				break
 			}
 		}
@@ -162,7 +220,7 @@ func (s *Scavenger) deleteFairHandler(
 	if *nProcessed >= limit {
 		return handlerStatusDefer
 	}
-	if hasLiveTasks {
+	if hasRemainingTasks {
 		return handlerStatusDone
 	}
 	s.tryDeleteTaskQueue(store, key, state)

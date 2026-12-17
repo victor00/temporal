@@ -262,7 +262,17 @@ func TestFairScavengerContinuesAfterPartialDelete(t *testing.T) {
 			Limit:              2,
 			ConditionRangeID:   7,
 		}).Return(1, nil),
-		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		mgr.EXPECT().GetTasks(gomock.Any(), &p.GetTasksRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueue:          key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			InclusiveMinPass:   first.GetTaskPass(),
+			InclusiveMinTaskID: first.GetTaskId() + 1,
+			ExclusiveMaxTaskID: math.MaxInt64,
+			Subqueue:           0,
+			PageSize:           taskBatchSize,
+			UseLimit:           true,
+		}).Return(
 			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{second}}, nil,
 		),
 		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
@@ -526,11 +536,29 @@ func TestFairScavengerDefersBeforeDoneWhenLiveTaskAndLimitReached(t *testing.T) 
 	info := newSubqueueTaskQueueInfo(7, 1)
 	expired := testTask(9, 42, true)
 	live := testTask(10, 42, false)
-	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
-		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   live.GetTaskPass(),
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(1, nil),
 	)
 
 	require.Equal(t, handlerStatusDefer, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
 }
 
 func TestFairScavengerStopsAtLiveTaskBeforeHigherPassExpired(t *testing.T) {
@@ -552,4 +580,396 @@ func TestFairScavengerStopsAtLiveTaskBeforeHigherPassExpired(t *testing.T) {
 
 	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
 	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerDeletesExpiredPrefixBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	live := testTask(10, 42, false)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   live.GetTaskPass(),
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(1, nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerResumesPartialPrefixBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	first := testTask(9, 42, true)
+	second := testTask(10, 42, true)
+	live := testTask(11, 42, false)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	fairGet := func(minPass, minTaskID int64) *p.GetTasksRequest {
+		return &p.GetTasksRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueue:          key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			InclusiveMinPass:   minPass,
+			InclusiveMinTaskID: minTaskID,
+			ExclusiveMaxTaskID: math.MaxInt64,
+			Subqueue:           0,
+			PageSize:           taskBatchSize,
+			UseLimit:           true,
+		}
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), fairGet(1, 0)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{first, second, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   live.GetTaskPass(),
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              2,
+			ConditionRangeID:   7,
+		}).Return(1, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), fairGet(first.GetTaskPass(), first.GetTaskId()+1)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{second, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   live.GetTaskPass(),
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(1, nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(2), scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerSkipsQueueWithoutRangeID(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(0, 1)
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+}
+
+func TestFairScavengerKeepsQueueWhenPrefixDeleteMakesNoProgress(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	live := testTask(10, 42, false)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+		NamespaceID:        key.NamespaceID,
+		TaskQueueName:      key.TaskQueueName,
+		TaskType:           key.TaskQueueType,
+		ExclusiveMaxPass:   live.GetTaskPass(),
+		ExclusiveMaxTaskID: live.GetTaskId(),
+		Subqueue:           0,
+		Limit:              1,
+		ConditionRangeID:   7,
+	}).Return(0, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerKeepsQueueWhenExpiredDeleteMakesNoProgress(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerStopsOnRangeIDConditionFailureBeforeLive(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	live := testTask(10, 42, false)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   live.GetTaskPass(),
+			ExclusiveMaxTaskID: live.GetTaskId(),
+			Subqueue:           0,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(0, &p.ConditionFailedError{Msg: "task queue range id changed"}),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Zero(t, scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerCountsUnknownRowsBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	live := testTask(10, 42, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(p.UnknownNumRowsAffected, nil)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerReturnsErrWhenPrefixDeleteFails(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	expired := testTask(9, 42, true)
+	live := testTask(10, 42, false)
+	mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+		&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{expired, live}}, nil,
+	)
+	mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(0, errTest)
+
+	require.Equal(t, handlerStatusErr, scavenger.newTask(info).Run())
+}
+
+func TestFairScavengerScansNextBatchAfterFullDelete(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	batch := make([]*persistencespb.AllocatedTaskInfo, 0, taskBatchSize)
+	for i := range taskBatchSize {
+		batch = append(batch, testTask(int64(i+1), 42, true))
+	}
+	last := testTask(int64(taskBatchSize+1), 42, true)
+	fairGet := func(minPass, minTaskID int64) *p.GetTasksRequest {
+		return &p.GetTasksRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueue:          key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			InclusiveMinPass:   minPass,
+			InclusiveMinTaskID: minTaskID,
+			ExclusiveMaxTaskID: math.MaxInt64,
+			Subqueue:           0,
+			PageSize:           taskBatchSize,
+			UseLimit:           true,
+		}
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), fairGet(1, 0)).Return(
+			&p.GetTasksResponse{Tasks: batch}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   batch[len(batch)-1].GetTaskPass(),
+			ExclusiveMaxTaskID: batch[len(batch)-1].GetTaskId() + 1,
+			Subqueue:           0,
+			Limit:              taskBatchSize,
+			ConditionRangeID:   7,
+		}).Return(taskBatchSize, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), fairGet(batch[len(batch)-1].GetTaskPass(), batch[len(batch)-1].GetTaskId()+1)).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{last}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   last.GetTaskPass(),
+			ExclusiveMaxTaskID: last.GetTaskId() + 1,
+			Subqueue:           0,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(1, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(taskBatchSize+1), scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerCountsUnknownRowsForFullBatch(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 1)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	batch := make([]*persistencespb.AllocatedTaskInfo, 0, taskBatchSize)
+	for i := range taskBatchSize {
+		batch = append(batch, testTask(int64(i+1), 42, true))
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: batch}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(p.UnknownNumRowsAffected, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), &p.GetTasksRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueue:          key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			InclusiveMinPass:   batch[len(batch)-1].GetTaskPass(),
+			InclusiveMinTaskID: batch[len(batch)-1].GetTaskId() + 1,
+			ExclusiveMaxTaskID: math.MaxInt64,
+			Subqueue:           0,
+			PageSize:           taskBatchSize,
+			UseLimit:           true,
+		}).Return(&p.GetTasksResponse{}, nil),
+		mgr.EXPECT().DeleteTaskQueue(gomock.Any(), &p.DeleteTaskQueueRequest{
+			TaskQueue: &key,
+			RangeID:   7,
+		}).Return(nil),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(taskBatchSize), scavenger.stats.task.nDeleted)
+}
+
+func TestFairScavengerStopsOnRangeIDConditionFailureInSecondSubqueue(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mgr := p.NewMockTaskManager(ctrl)
+	var fairMgr p.FairTaskManager = mgr
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	info := newSubqueueTaskQueueInfo(7, 2)
+	first := testTask(9, 42, true)
+	second := testTask(10, 42, true)
+	key := p.TaskQueueKey{
+		NamespaceID:   info.Data.NamespaceId,
+		TaskQueueName: info.Data.Name,
+		TaskQueueType: info.Data.TaskType,
+	}
+	gomock.InOrder(
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{first}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), gomock.Any()).Return(1, nil),
+		mgr.EXPECT().GetTasks(gomock.Any(), gomock.Any()).Return(
+			&p.GetTasksResponse{Tasks: []*persistencespb.AllocatedTaskInfo{second}}, nil,
+		),
+		mgr.EXPECT().CompleteTasksLessThan(gomock.Any(), &p.CompleteTasksLessThanRequest{
+			NamespaceID:        key.NamespaceID,
+			TaskQueueName:      key.TaskQueueName,
+			TaskType:           key.TaskQueueType,
+			ExclusiveMaxPass:   second.GetTaskPass(),
+			ExclusiveMaxTaskID: second.GetTaskId() + 1,
+			Subqueue:           1,
+			Limit:              1,
+			ConditionRangeID:   7,
+		}).Return(0, &p.ConditionFailedError{Msg: "task queue range id changed"}),
+	)
+
+	require.Equal(t, handlerStatusDone, scavenger.newTask(info).Run())
+	require.Equal(t, int64(1), scavenger.stats.task.nDeleted)
 }

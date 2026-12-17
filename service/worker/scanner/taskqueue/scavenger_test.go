@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
@@ -367,6 +368,38 @@ func TestScavengerContinuesToNextStoreAfterListError(t *testing.T) {
 	require.Len(t, recorder.tasks, 1)
 }
 
+func TestScavengerSkipsStoreWithUnsupportedList(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	classicMgr := p.NewMockTaskManager(ctrl)
+	fairMgr := p.NewMockTaskManager(ctrl)
+	var fair p.FairTaskManager = fairMgr
+	scavenger := NewScavenger(classicMgr, fair, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.status.Store(common.DaemonStatusStarted)
+	scavenger.pollInterval = time.Millisecond
+	recorder := &recordingExecutor{}
+	scavenger.executor = recorder
+	scavenger.stopWG.Add(1)
+	t.Cleanup(scavenger.lifecycleCancel)
+
+	fairInfo := newSubqueueTaskQueueInfo(8, 1)
+	fairInfo.Data.Name = "fair-test-task-queue"
+	classicMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		nil, serviceerror.NewUnimplemented("ListTaskQueue is not supported"),
+	)
+	fairMgr.EXPECT().ListTaskQueue(gomock.Any(), gomock.Any()).Return(
+		&p.ListTaskQueueResponse{Items: []*p.PersistedTaskQueueInfo{fairInfo}}, nil,
+	)
+
+	scavenger.run()
+	require.Len(t, recorder.tasks, 1)
+	select {
+	case <-scavenger.stopC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scavenger to stop")
+	}
+}
+
 func newSQLiteTaskManagers(t *testing.T) (p.TaskManager, p.FairTaskManager) {
 	t.Helper()
 	cfg := &config.SQL{
@@ -446,6 +479,66 @@ func TestFairScavengerSQLIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Tasks, 1)
 	require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
+}
+
+func TestFairScavengerSQLDeletesExpiredPrefixBeforeLiveTask(t *testing.T) {
+	t.Parallel()
+	_, fairMgr := newSQLiteTaskManagers(t)
+	ctx := t.Context()
+	namespaceID := uuid.NewString()
+	taskQueueName := "fair-sql-prefix"
+	taskQueueInfo := &persistencespb.TaskQueueInfo{
+		NamespaceId:    namespaceID,
+		Name:           taskQueueName,
+		TaskType:       enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		Kind:           enumspb.TASK_QUEUE_KIND_NORMAL,
+		LastUpdateTime: timestamppb.New(time.Now().Add(-72 * time.Hour)),
+	}
+	_, err := fairMgr.CreateTaskQueue(ctx, &p.CreateTaskQueueRequest{
+		RangeID:       9,
+		TaskQueueInfo: taskQueueInfo,
+	})
+	require.NoError(t, err)
+
+	expiredBeforeLive := testTask(3, 1500, true)
+	live := testTask(20, 2000, false)
+	expiredBehindLive := testTask(30, 2500, true)
+	_, err = fairMgr.CreateTasks(ctx, &p.CreateTasksRequest{
+		TaskQueueInfo: &p.PersistedTaskQueueInfo{RangeID: 9, Data: taskQueueInfo},
+		Tasks:         []*persistencespb.AllocatedTaskInfo{expiredBeforeLive, live, expiredBehindLive},
+	})
+	require.NoError(t, err)
+
+	scavenger := NewScavenger(nil, fairMgr, metrics.NoopMetricsHandler, log.NewTestLogger())
+	scavenger.pollInterval = time.Millisecond
+	scavenger.Start()
+	select {
+	case <-scavenger.stopC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scavenger to finish")
+	}
+
+	resp, err := fairMgr.GetTasks(ctx, &p.GetTasksRequest{
+		NamespaceID:        namespaceID,
+		TaskQueue:          taskQueueName,
+		TaskType:           enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		InclusiveMinPass:   1,
+		InclusiveMinTaskID: 0,
+		ExclusiveMaxTaskID: math.MaxInt64,
+		Subqueue:           0,
+		PageSize:           taskBatchSize,
+		UseLimit:           true,
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Tasks, 2)
+	require.Equal(t, int64(20), resp.Tasks[0].GetTaskId())
+	require.Equal(t, int64(30), resp.Tasks[1].GetTaskId())
+	_, err = fairMgr.GetTaskQueue(ctx, &p.GetTaskQueueRequest{
+		NamespaceID: namespaceID,
+		TaskQueue:   taskQueueName,
+		TaskType:    enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+	})
+	require.NoError(t, err)
 }
 
 func TestScavengerStopsWhenExecutorRejectsTask(t *testing.T) {
