@@ -187,8 +187,9 @@ func (d *taskQueueStore) UpdateTaskQueue(
 	var applied bool
 	previous := make(map[string]any)
 
-	if d.version == matchingTaskVersion1 && request.TaskQueueKind == enumspb.TASK_QUEUE_KIND_STICKY {
-		// V1 TTL logic - only applies to V1
+	// Sticky task queue metadata expires according to ExpiryTime for both task schema
+	// versions. switchTasksTable selects the v1 or v2 table.
+	if request.TaskQueueKind == enumspb.TASK_QUEUE_KIND_STICKY {
 		expiryTTL := stickyTaskQueueMetadataTTL(request.ExpiryTime, time.Now())
 		batch := d.Session.NewBatch(gocql.LoggedBatch).WithContext(ctx)
 

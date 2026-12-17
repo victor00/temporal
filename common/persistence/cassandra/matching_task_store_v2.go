@@ -15,6 +15,10 @@ const (
 		`namespace_id, task_queue_name, task_queue_type, type, pass, task_id, task, task_encoding) ` +
 		`VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
 
+	templateCreateTaskWithTTLQuery_v2 = `INSERT INTO tasks_v2 (` +
+		`namespace_id, task_queue_name, task_queue_type, type, pass, task_id, task, task_encoding) ` +
+		`VALUES(?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?`
+
 	templateGetTasksQuery_v2 = `SELECT task_id, task, task_encoding ` +
 		`FROM tasks_v2 ` +
 		`WHERE namespace_id = ? ` +
@@ -73,15 +77,29 @@ func (d *matchingTaskStoreV2) CreateTasks(
 			return nil, serviceerror.NewInternal("invalid fair queue task missing pass number")
 		}
 
-		batch.Query(templateCreateTaskQuery_v2,
-			namespaceID,
-			taskQueue,
-			taskQueueType,
-			rowTypeTaskInSubqueue(task.Subqueue),
-			task.TaskPass,
-			task.TaskId,
-			task.Task.Data,
-			task.Task.EncodingType.String())
+		ttl := getTaskTTL(task.ExpiryTime)
+		if ttl <= 0 || ttl > maxCassandraTTL {
+			batch.Query(templateCreateTaskQuery_v2,
+				namespaceID,
+				taskQueue,
+				taskQueueType,
+				rowTypeTaskInSubqueue(task.Subqueue),
+				task.TaskPass,
+				task.TaskId,
+				task.Task.Data,
+				task.Task.EncodingType.String())
+		} else {
+			batch.Query(templateCreateTaskWithTTLQuery_v2,
+				namespaceID,
+				taskQueue,
+				taskQueueType,
+				rowTypeTaskInSubqueue(task.Subqueue),
+				task.TaskPass,
+				task.TaskId,
+				task.Task.Data,
+				task.Task.EncodingType.String(),
+				ttl)
+		}
 	}
 
 	// The following query is used to ensure that range_id didn't change.

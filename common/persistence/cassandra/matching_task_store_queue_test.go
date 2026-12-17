@@ -8,6 +8,19 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestStickyTaskQueueMetadataTTLQueries(t *testing.T) {
+	t.Parallel()
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart1, matchingTaskVersion1), "USING TTL ?")
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart1, matchingTaskVersion1), "(namespace_id, task_queue_name, task_queue_type, type, task_id)")
+	require.NotContains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart1, matchingTaskVersion1), "tasks_v2")
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart2, matchingTaskVersion1), "USING TTL ?")
+	require.NotContains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart2, matchingTaskVersion1), "pass = 0")
+
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart1, matchingTaskVersion2), "tasks_v2")
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart1, matchingTaskVersion2), "pass, task_id")
+	require.Contains(t, switchTasksTable(templateUpdateTaskQueueQueryWithTTLPart2, matchingTaskVersion2), "AND pass = 0")
+}
+
 /*
 TestStickyTaskQueueMetadataTTL tests how metadata expiry becomes a Cassandra TTL:
 1. Verify omitted expiry produces no TTL and a future expiry preserves its remaining seconds.
