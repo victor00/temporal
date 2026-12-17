@@ -56,6 +56,7 @@ type (
 		hostInfo               membership.HostInfo
 		executionManager       persistence.ExecutionManager
 		taskManager            persistence.TaskManager
+		fairTaskManager        persistence.FairTaskManager
 		historyClient          resource.HistoryClient
 		namespaceRegistry      namespace.Registry
 		workerServiceResolver  membership.ServiceResolver
@@ -131,6 +132,7 @@ func NewService(
 	metricsHandler metrics.Handler,
 	metadataManager persistence.MetadataManager,
 	taskManager persistence.TaskManager,
+	fairTaskManager persistence.FairTaskManager,
 	historyClient resource.HistoryClient,
 	workerManager *workerManager,
 	perNamespaceWorkerManager *PerNamespaceWorkerManager,
@@ -165,6 +167,7 @@ func NewService(
 		metricsHandler:            metricsHandler,
 		metadataManager:           metadataManager,
 		taskManager:               taskManager,
+		fairTaskManager:           fairTaskManager,
 		historyClient:             historyClient,
 		visibilityManager:         visibilityManager,
 
@@ -357,6 +360,7 @@ func (s *Service) initScanner(serializer serialization.Serializer) error {
 		s.metadataManager,
 		s.visibilityManager,
 		s.taskManager,
+		s.fairTaskManager,
 		s.historyClient,
 		adminClient,
 		s.matchingClient,

@@ -263,7 +263,7 @@ func (d *taskQueueStore) ListTaskQueue(
 	_ context.Context,
 	_ *p.ListTaskQueueRequest,
 ) (*p.InternalListTaskQueueResponse, error) {
-	return nil, serviceerror.NewUnavailable("unsupported operation")
+	return nil, serviceerror.NewUnimplemented("ListTaskQueue is not supported by the Cassandra task store")
 }
 
 func (d *taskQueueStore) DeleteTaskQueue(

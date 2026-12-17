@@ -1,6 +1,7 @@
 package taskqueue
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"sync/atomic"
@@ -16,13 +17,20 @@ import (
 )
 
 type (
+	scavengerStore struct {
+		db   p.TaskManager
+		fair bool
+	}
+
 	// Scavenger is the type that holds the state for task queue scavenger daemon
 	Scavenger struct {
-		db             p.TaskManager
+		stores         []scavengerStore
 		executor       executor.Executor
 		metricsHandler metrics.Handler
 		logger         log.Logger
 		stats          stats
+		pollInterval   time.Duration
+		maxTasksPerJob int
 		status         atomic.Int32
 		stopC          chan struct{}
 		stopWG         sync.WaitGroup
@@ -35,6 +43,7 @@ type (
 		rangeID        int64
 		lastUpdated    time.Time
 		retainMetadata bool
+		subqueueCount  int
 	}
 
 	stats struct {
@@ -53,7 +62,8 @@ type (
 	executorTask struct {
 		p.TaskQueueKey
 		taskQueueState
-		scvg *Scavenger
+		store scavengerStore
+		scvg  *Scavenger
 	}
 )
 
@@ -78,7 +88,23 @@ var (
 // two conditions
 //   - either all task queues are processed successfully (or)
 //   - Stop() method is called to stop the scavenger
-func NewScavenger(db p.TaskManager, metricsHandler metrics.Handler, logger log.Logger) *Scavenger {
+func NewScavenger(
+	db p.TaskManager,
+	fairTaskManager p.FairTaskManager,
+	metricsHandler metrics.Handler,
+	logger log.Logger,
+) *Scavenger {
+	var stores []scavengerStore
+	if db != nil {
+		stores = append(stores, scavengerStore{db: db})
+	}
+	if fairTaskManager != nil {
+		stores = append(stores, scavengerStore{db: fairTaskManager, fair: true})
+	}
+	return newScavenger(stores, metricsHandler, logger)
+}
+
+func newScavenger(stores []scavengerStore, metricsHandler metrics.Handler, logger log.Logger) *Scavenger {
 	stopC := make(chan struct{})
 	taskExecutor := executor.NewFixedSizePoolExecutor(
 		taskQueueBatchSize, executorMaxDeferredTasks, metricsHandler, metrics.TaskQueueScavengerScope)
@@ -89,7 +115,7 @@ func NewScavenger(db p.TaskManager, metricsHandler metrics.Handler, logger log.L
 		),
 	)
 	return &Scavenger{
-		db:              db,
+		stores:          stores,
 		metricsHandler:  metricsHandler.WithTags(metrics.OperationTag(metrics.TaskQueueScavengerScope)),
 		logger:          logger,
 		stopC:           stopC,
@@ -131,7 +157,11 @@ func (s *Scavenger) Alive() bool {
 	return s.status.Load() == common.DaemonStatusStarted
 }
 
-// run does a single run over all executorTask queues
+func (s *Scavenger) jobLimit() int {
+	return cmp.Or(s.maxTasksPerJob, maxTasksPerJob)
+}
+
+// run does a single run over all executorTask queues in every configured store.
 func (s *Scavenger) run() {
 	defer func() {
 		s.emitStats()
@@ -139,39 +169,47 @@ func (s *Scavenger) run() {
 		s.stopWG.Done()
 	}()
 
-	var pageToken []byte
-	for {
-		resp, err := s.listTaskQueue(s.lifecycleCtx, taskQueueBatchSize, pageToken)
-		if err != nil {
-			s.logger.Error("listTaskQueue error", tag.Error(err))
+	for _, store := range s.stores {
+		if !s.submitStoreTasks(store) {
 			return
-		}
-
-		for _, item := range resp.Items {
-			atomic.AddInt64(&s.stats.taskqueue.nProcessed, 1)
-			if !s.executor.Submit(s.newTask(item)) {
-				return
-			}
-		}
-
-		pageToken = resp.NextPageToken
-		if pageToken == nil {
-			break
 		}
 	}
 
 	s.awaitExecutor()
 }
 
+func (s *Scavenger) submitStoreTasks(store scavengerStore) bool {
+	var pageToken []byte
+	for {
+		resp, err := s.listTaskQueue(s.lifecycleCtx, store, taskQueueBatchSize, pageToken)
+		if err != nil {
+			s.logger.Error("listTaskQueue error", tag.Error(err))
+			return true
+		}
+
+		for _, item := range resp.Items {
+			atomic.AddInt64(&s.stats.taskqueue.nProcessed, 1)
+			if !s.executor.Submit(s.newTaskForStore(store, item)) {
+				return false
+			}
+		}
+
+		pageToken = resp.NextPageToken
+		if pageToken == nil {
+			return true
+		}
+	}
+}
+
 // process is a callback function that gets invoked from within the executor.Run() method
-func (s *Scavenger) process(key *p.TaskQueueKey, state *taskQueueState) executor.TaskStatus {
-	return s.deleteHandler(key, state)
+func (s *Scavenger) process(store scavengerStore, key *p.TaskQueueKey, state *taskQueueState) executor.TaskStatus {
+	return s.deleteHandler(store, key, state)
 }
 
 func (s *Scavenger) awaitExecutor() {
 	outstanding := s.executor.TaskCount()
 	for outstanding > 0 {
-		timer := time.NewTimer(executorPollInterval)
+		timer := time.NewTimer(cmp.Or(s.pollInterval, executorPollInterval))
 		select {
 		case <-timer.C:
 			outstanding = s.executor.TaskCount()
@@ -184,14 +222,18 @@ func (s *Scavenger) awaitExecutor() {
 }
 
 func (s *Scavenger) emitStats() {
-	metrics.TaskProcessedCount.With(s.metricsHandler).Record(float64(s.stats.task.nProcessed))
-	metrics.TaskDeletedCount.With(s.metricsHandler).Record(float64(s.stats.task.nDeleted))
-	metrics.TaskQueueProcessedCount.With(s.metricsHandler).Record(float64(s.stats.taskqueue.nProcessed))
-	metrics.TaskQueueDeletedCount.With(s.metricsHandler).Record(float64(s.stats.taskqueue.nDeleted))
+	metrics.TaskProcessedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.task.nProcessed)))
+	metrics.TaskDeletedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.task.nDeleted)))
+	metrics.TaskQueueProcessedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.taskqueue.nProcessed)))
+	metrics.TaskQueueDeletedCount.With(s.metricsHandler).Record(float64(atomic.LoadInt64(&s.stats.taskqueue.nDeleted)))
 }
 
-// newTask returns a new instance of an executable task which will process a single task queue
+// newTask returns an executable task for the first configured store.
 func (s *Scavenger) newTask(info *p.PersistedTaskQueueInfo) executor.Task {
+	return s.newTaskForStore(s.stores[0], info)
+}
+
+func (s *Scavenger) newTaskForStore(store scavengerStore, info *p.PersistedTaskQueueInfo) executor.Task {
 	return &executorTask{
 		TaskQueueKey: p.TaskQueueKey{
 			NamespaceID:   info.Data.GetNamespaceId(),
@@ -202,12 +244,14 @@ func (s *Scavenger) newTask(info *p.PersistedTaskQueueInfo) executor.Task {
 			rangeID:        info.RangeID,
 			lastUpdated:    info.Data.LastUpdateTime.AsTime(),
 			retainMetadata: info.Data.GetExclusiveWorkerAssignment() != nil,
+			subqueueCount:  max(1, len(info.Data.Subqueues)),
 		},
-		scvg: s,
+		store: store,
+		scvg:  s,
 	}
 }
 
 // Run runs the task
 func (t *executorTask) Run() executor.TaskStatus {
-	return t.scvg.process(&t.TaskQueueKey, &t.taskQueueState)
+	return t.scvg.process(t.store, &t.TaskQueueKey, &t.taskQueueState)
 }
